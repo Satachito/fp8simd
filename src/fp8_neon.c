@@ -225,119 +225,189 @@ static float ne_dot(fp8_format fa, const uint8_t *a, fp8_format fb, const uint8_
     return r;
 }
 
-/* ---- small-M (GEMV-like): A rows pre-decoded (scaled) in L1, B decoded in registers ---- */
+/* ---- small-M (GEMV-like) ----
+ * A rows are decoded once (scaled FP16 with FHM, scaled FP32 otherwise).  Two ways to feed B:
+ *   reg : decode B in registers right before use (best when M <= 4: one A block, no store/load)
+ *   buf : decode a K-chunk of a B row pair once into an L1 buffer and reuse it for all M rows
+ *         (avoids re-decoding B for every 4-row block of A; matters when FCVTL is slow, e.g. N1)
+ * Default: reg for M <= 4, buf otherwise.  Env FP8_SMALLM_MODE=reg|buf forces one (for tuning). */
 #define SMALL_M 24
+#define KCH 512
 #if USE_FHM
 typedef uint16_t adec_t;   /* scaled FP16 */
-static void dec_row(fp8_format f, const uint8_t *s, adec_t *d, size_t K, size_t Kq)
+#define ADEC_PER_16 2      /* vectors per 16 elements */
+static inline void dec_store16(fp8_format f, uint8x16_t v, adec_t *d)
 {
-    for (size_t k = 0; k < Kq; k += 16) {
-        uint16x8_t h0, h1;
-        dec16_h(f, ld16z(s + k, k < K ? K - k : 0), &h0, &h1);
-        vst1q_u16(d + k, h0); vst1q_u16(d + k + 8, h1);
-    }
-}
-static inline __attribute__((always_inline))
-void gemv_blk(const int MB, fp8_format fb, const adec_t *A, size_t Kq,
-              const uint8_t *b0, const uint8_t *b1, size_t K, float out[4][2])
-{
-    const int NA = MB <= 2 ? 4 : 2;
-    float32x4_t c[4][2][4];
-    for (int r = 0; r < MB; r++) for (int j = 0; j < 2; j++) for (int q = 0; q < NA; q++) c[r][j][q] = vdupq_n_f32(0);
-    for (size_t k = 0; k < K; k += 16) {
-        uint16x8_t p0, p1, q0, q1;
-        dec16_h(fb, ld16z(b0 + k, K - k), &p0, &p1);
-        dec16_h(fb, ld16z(b1 + k, K - k), &q0, &q1);
-        float16x8_t P0 = vreinterpretq_f16_u16(p0), P1 = vreinterpretq_f16_u16(p1);
-        float16x8_t Q0 = vreinterpretq_f16_u16(q0), Q1 = vreinterpretq_f16_u16(q1);
-        for (int r = 0; r < MB; r++) {
-            float16x8_t x0 = vreinterpretq_f16_u16(vld1q_u16(A + r * Kq + k));
-            float16x8_t x1 = vreinterpretq_f16_u16(vld1q_u16(A + r * Kq + k + 8));
-            c[r][0][0] = vfmlalq_low_f16(c[r][0][0], x0, P0);
-            c[r][0][1] = vfmlalq_high_f16(c[r][0][1], x0, P0);
-            c[r][0][2 % NA] = vfmlalq_low_f16(c[r][0][2 % NA], x1, P1);
-            c[r][0][3 % NA] = vfmlalq_high_f16(c[r][0][3 % NA], x1, P1);
-            c[r][1][0] = vfmlalq_low_f16(c[r][1][0], x0, Q0);
-            c[r][1][1] = vfmlalq_high_f16(c[r][1][1], x0, Q0);
-            c[r][1][2 % NA] = vfmlalq_low_f16(c[r][1][2 % NA], x1, Q1);
-            c[r][1][3 % NA] = vfmlalq_high_f16(c[r][1][3 % NA], x1, Q1);
-        }
-    }
-    for (int r = 0; r < MB; r++)
-        for (int j = 0; j < 2; j++) {
-            float32x4_t t = vaddq_f32(c[r][j][0], c[r][j][1]);
-            if (NA == 4) t = vaddq_f32(t, vaddq_f32(c[r][j][2], c[r][j][3]));
-            out[r][j] = vaddvq_f32(t);
-        }
+    uint16x8_t h0, h1;
+    dec16_h(f, v, &h0, &h1);
+    vst1q_u16(d, h0); vst1q_u16(d + 8, h1);
 }
 #else
 typedef float adec_t;      /* scaled FP32 */
+static inline void dec_store16(fp8_format f, uint8x16_t v, adec_t *d)
+{
+    float32x4_t y[4];
+    dec16_hf32(f, v, y);
+    for (int q = 0; q < 4; q++) vst1q_f32(d + 4 * q, y[q]);
+}
+#endif
 static void dec_row(fp8_format f, const uint8_t *s, adec_t *d, size_t K, size_t Kq)
 {
-    for (size_t k = 0; k < Kq; k += 16) {
-        float32x4_t y[4];
-        dec16_hf32(f, ld16z(s + k, k < K ? K - k : 0), y);
-        for (int q = 0; q < 4; q++) vst1q_f32(d + k + 4 * q, y[q]);
+    size_t k = 0;
+    for (; k + 16 <= K; k += 16) dec_store16(f, vld1q_u8(s + k), d + k);
+    for (; k < Kq; k += 16) dec_store16(f, ld16z(s + k, k < K ? K - k : 0), d + k);
+}
+
+/* one 16-element step for MB rows of A against two B vectors (already decoded) */
+#if USE_FHM
+typedef struct { float16x8_t v[2]; } bvec_t;
+static inline bvec_t bvec_from_u8(fp8_format f, uint8x16_t v)
+{
+    uint16x8_t h0, h1; dec16_h(f, v, &h0, &h1);
+    bvec_t r = {{vreinterpretq_f16_u16(h0), vreinterpretq_f16_u16(h1)}}; return r;
+}
+static inline bvec_t bvec_load(const adec_t *p)
+{
+    bvec_t r = {{vreinterpretq_f16_u16(vld1q_u16(p)), vreinterpretq_f16_u16(vld1q_u16(p + 8))}}; return r;
+}
+#define NACC(MB) ((MB) <= 2 ? 4 : 2)
+static inline __attribute__((always_inline))
+void step16(const int MB, float32x4_t c[4][2][4], const adec_t *A, size_t Kq, size_t k, bvec_t P, bvec_t Q)
+{
+    const int NA = NACC(MB);
+    for (int r = 0; r < MB; r++) {
+        float16x8_t x0 = vreinterpretq_f16_u16(vld1q_u16(A + r * Kq + k));
+        float16x8_t x1 = vreinterpretq_f16_u16(vld1q_u16(A + r * Kq + k + 8));
+        c[r][0][0] = vfmlalq_low_f16(c[r][0][0], x0, P.v[0]);
+        c[r][0][1] = vfmlalq_high_f16(c[r][0][1], x0, P.v[0]);
+        c[r][0][2 % NA] = vfmlalq_low_f16(c[r][0][2 % NA], x1, P.v[1]);
+        c[r][0][3 % NA] = vfmlalq_high_f16(c[r][0][3 % NA], x1, P.v[1]);
+        c[r][1][0] = vfmlalq_low_f16(c[r][1][0], x0, Q.v[0]);
+        c[r][1][1] = vfmlalq_high_f16(c[r][1][1], x0, Q.v[0]);
+        c[r][1][2 % NA] = vfmlalq_low_f16(c[r][1][2 % NA], x1, Q.v[1]);
+        c[r][1][3 % NA] = vfmlalq_high_f16(c[r][1][3 % NA], x1, Q.v[1]);
     }
 }
-static inline __attribute__((always_inline))
-void gemv_blk(const int MB, fp8_format fb, const adec_t *A, size_t Kq,
-              const uint8_t *b0, const uint8_t *b1, size_t K, float out[4][2])
+#else
+typedef struct { float32x4_t v[4]; } bvec_t;
+static inline bvec_t bvec_from_u8(fp8_format f, uint8x16_t v) { bvec_t r; dec16_hf32(f, v, r.v); return r; }
+static inline bvec_t bvec_load(const adec_t *p)
 {
-    const int NA = MB <= 2 ? 4 : 2;
-    float32x4_t c[4][2][4];
-    for (int r = 0; r < MB; r++) for (int j = 0; j < 2; j++) for (int q = 0; q < NA; q++) c[r][j][q] = vdupq_n_f32(0);
-    for (size_t k = 0; k < K; k += 16) {
-        float32x4_t y0[4], y1[4];
-        dec16_hf32(fb, ld16z(b0 + k, K - k), y0);
-        dec16_hf32(fb, ld16z(b1 + k, K - k), y1);
-        for (int r = 0; r < MB; r++)
-            for (int q = 0; q < 4; q++) {
-                float32x4_t x = vld1q_f32(A + r * Kq + k + 4 * q);
-                c[r][0][q % NA] = vfmaq_f32(c[r][0][q % NA], x, y0[q]);
-                c[r][1][q % NA] = vfmaq_f32(c[r][1][q % NA], x, y1[q]);
-            }
-    }
+    bvec_t r = {{vld1q_f32(p), vld1q_f32(p + 4), vld1q_f32(p + 8), vld1q_f32(p + 12)}}; return r;
+}
+#define NACC(MB) ((MB) <= 2 ? 4 : 2)
+static inline __attribute__((always_inline))
+void step16(const int MB, float32x4_t c[4][2][4], const adec_t *A, size_t Kq, size_t k, bvec_t P, bvec_t Q)
+{
+    const int NA = NACC(MB);
     for (int r = 0; r < MB; r++)
-        for (int j = 0; j < 2; j++) {
-            float32x4_t t = vaddq_f32(c[r][j][0], c[r][j][1]);
-            if (NA == 4) t = vaddq_f32(t, vaddq_f32(c[r][j][2], c[r][j][3]));
-            out[r][j] = vaddvq_f32(t);
+        for (int q = 0; q < 4; q++) {
+            float32x4_t x = vld1q_f32(A + r * Kq + k + 4 * q);
+            c[r][0][q % NA] = vfmaq_f32(c[r][0][q % NA], x, P.v[q]);
+            c[r][1][q % NA] = vfmaq_f32(c[r][1][q % NA], x, Q.v[q]);
         }
 }
 #endif
 
+static inline __attribute__((always_inline))
+void acc_zero(const int MB, float32x4_t c[4][2][4])
+{
+    for (int r = 0; r < MB; r++) for (int j = 0; j < 2; j++) for (int q = 0; q < 4; q++) c[r][j][q] = vdupq_n_f32(0);
+}
+static inline __attribute__((always_inline))
+void acc_reduce(const int MB, float32x4_t c[4][2][4], float out[4][2])
+{
+    const int NA = NACC(MB);
+    for (int r = 0; r < MB; r++)
+        for (int j = 0; j < 2; j++) {
+            float32x4_t t = vaddq_f32(c[r][j][0], c[r][j][1]);
+            if (NA == 4) t = vaddq_f32(t, vaddq_f32(c[r][j][2], c[r][j][3]));
+            out[r][j] = vaddvq_f32(t);
+        }
+}
+
+/* reg mode: B decoded in registers straight from FP8 */
+static inline __attribute__((always_inline))
+void blk_reg(const int MB, fp8_format fb, const adec_t *A, size_t Kq,
+             const uint8_t *b0, const uint8_t *b1, size_t K, float out[4][2])
+{
+    float32x4_t c[4][2][4];
+    acc_zero(MB, c);
+    size_t k = 0, K16 = K & ~(size_t)15;
+    for (; k < K16; k += 16)
+        step16(MB, c, A, Kq, k, bvec_from_u8(fb, vld1q_u8(b0 + k)), bvec_from_u8(fb, vld1q_u8(b1 + k)));
+    if (k < K)
+        step16(MB, c, A, Kq, k, bvec_from_u8(fb, ld16z(b0 + k, K - k)), bvec_from_u8(fb, ld16z(b1 + k, K - k)));
+    acc_reduce(MB, c, out);
+}
+/* buf mode: B chunk already decoded into bt0/bt1 (n16 elements, zero padded) */
+static inline __attribute__((always_inline))
+void blk_buf(const int MB, const adec_t *A, size_t Kq, const adec_t *bt0, const adec_t *bt1,
+             size_t n16, float out[4][2])
+{
+    float32x4_t c[4][2][4];
+    acc_zero(MB, c);
+    for (size_t k = 0; k < n16; k += 16) step16(MB, c, A, Kq, k, bvec_load(bt0 + k), bvec_load(bt1 + k));
+    acc_reduce(MB, c, out);
+}
+
 typedef struct {
-    fp8_format fb; size_t M, N, K, Kq, ldb, ldc; float alpha, scale;
+    fp8_format fb; size_t M, N, K, Kq, ldb, ldc; float scale; int buf;
     const adec_t *Ad; const uint8_t *anan, *B; float *C;
 } gemv_ctx;
+
+#define DISPATCH_MB(mb, CALL) switch (mb) { case 1: CALL(1); break; case 2: CALL(2); break; \
+                                            case 3: CALL(3); break; default: CALL(4); break; }
 
 static void gemv_range(void *vp, size_t pb, size_t pe)   /* units = pairs of B rows */
 {
     const gemv_ctx *g = vp;
     float out[4][2];
+    adec_t *bt = g->buf ? malloc(2 * KCH * sizeof(adec_t) + 64) : NULL;
+    float *acc = g->buf ? malloc(g->M * 2 * sizeof(float)) : NULL;
     for (size_t p = pb; p < pe; p++) {
         size_t j = 2 * p;
         int nb = j + 1 < g->N ? 2 : 1;
         const uint8_t *b0 = g->B + j * g->ldb, *b1 = nb == 2 ? b0 + g->ldb : b0;
         int bn0 = has_nan(g->fb, b0, g->K), bn1 = nb == 2 && has_nan(g->fb, b1, g->K);
-        for (size_t i = 0; i < g->M; i += 4) {
-            int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
-            const adec_t *a = g->Ad + i * g->Kq;
-            switch (mb) {
-            case 1: gemv_blk(1, g->fb, a, g->Kq, b0, b1, g->K, out); break;
-            case 2: gemv_blk(2, g->fb, a, g->Kq, b0, b1, g->K, out); break;
-            case 3: gemv_blk(3, g->fb, a, g->Kq, b0, b1, g->K, out); break;
-            default: gemv_blk(4, g->fb, a, g->Kq, b0, b1, g->K, out); break;
+        if (!g->buf) {
+            for (size_t i = 0; i < g->M; i += 4) {
+                int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
+                const adec_t *a = g->Ad + i * g->Kq;
+#define CALL(MB) blk_reg(MB, g->fb, a, g->Kq, b0, b1, g->K, out)
+                DISPATCH_MB(mb, CALL)
+#undef CALL
+                for (int r = 0; r < mb; r++) {
+                    float *c = g->C + (i + r) * g->ldc + j;
+                    int an = g->anan[i + r];
+                    c[0] = (an || bn0) ? NAN : out[r][0] * g->scale;
+                    if (nb == 2) c[1] = (an || bn1) ? NAN : out[r][1] * g->scale;
+                }
             }
-            for (int r = 0; r < mb; r++) {
-                float *c = g->C + (i + r) * g->ldc + j;
-                int an = g->anan[i + r];
-                c[0] = (an || bn0) ? NAN : out[r][0] * g->scale;
-                if (nb == 2) c[1] = (an || bn1) ? NAN : out[r][1] * g->scale;
+            continue;
+        }
+        memset(acc, 0, g->M * 2 * sizeof(float));
+        for (size_t k0 = 0; k0 < g->K; k0 += KCH) {
+            size_t kn = g->K - k0 < KCH ? g->K - k0 : KCH, n16 = (kn + 15) & ~(size_t)15;
+            dec_row(g->fb, b0 + k0, bt, kn, n16);
+            dec_row(g->fb, b1 + k0, bt + KCH, kn, n16);
+            for (size_t i = 0; i < g->M; i += 4) {
+                int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
+                const adec_t *a = g->Ad + i * g->Kq + k0;
+#define CALL(MB) blk_buf(MB, a, g->Kq, bt, bt + KCH, n16, out)
+                DISPATCH_MB(mb, CALL)
+#undef CALL
+                for (int r = 0; r < mb; r++) { acc[(i + r) * 2] += out[r][0]; acc[(i + r) * 2 + 1] += out[r][1]; }
             }
         }
+        for (size_t i = 0; i < g->M; i++) {
+            float *c = g->C + i * g->ldc + j;
+            int an = g->anan[i];
+            c[0] = (an || bn0) ? NAN : acc[i * 2] * g->scale;
+            if (nb == 2) c[1] = (an || bn1) ? NAN : acc[i * 2 + 1] * g->scale;
+        }
     }
+    free(bt); free(acc);
 }
 
 static void ne_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
@@ -345,12 +415,12 @@ static void ne_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, siz
                            float *C, size_t ldc)
 {
     size_t Kq = (K + 15) / 16 * 16;
-    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha, 0, NULL, NULL, B, C};
-    g.scale = alpha * fmt_scale(fa, fb);
+    const char *mode = getenv("FP8_SMALLM_MODE");
+    int buf = (mode && *mode) ? !strcmp(mode, "buf") : M > 4;
     adec_t *Ad = malloc(M * Kq * sizeof(adec_t) + 64);
     uint8_t *anan = malloc(M + 1);
     for (size_t i = 0; i < M; i++) { dec_row(fa, A + i * lda, Ad + i * Kq, K, Kq); anan[i] = (uint8_t)has_nan(fa, A + i * lda, K); }
-    g.Ad = Ad; g.anan = anan;
+    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha * fmt_scale(fa, fb), buf, Ad, anan, B, C};
     fp8_parallel_for((N + 1) / 2, fp8_grain(2 * M * K, 16), gemv_range, &g);
     free(Ad); free(anan);
 }

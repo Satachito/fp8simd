@@ -1,11 +1,12 @@
 /* Throughput benchmark: every available backend vs the scalar (LUT) baseline. */
-#define _POSIX_C_SOURCE 199309L
+#define _POSIX_C_SOURCE 200112L
 #include "../src/fp8.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#include <stdint.h>
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static volatile float sink;
@@ -64,6 +65,35 @@ int main(int argc, char **argv)
         printf("\n");
         free(A); free(B); free(C);
     }
+#ifdef __aarch64__
+    {   /* small-M strategies (Arm): decode B in registers per A block vs. once per K-chunk into L1 */
+        size_t sm[][3] = {{1, 4096, 4096}, {2, 4096, 4096}, {4, 4096, 4096}, {8, 4096, 4096}, {16, 4096, 4096}, {24, 4096, 4096}};
+        printf("\nsmall-M strategies, single thread, GFLOP/s (default: reg for M<=4, buf otherwise)\n");
+        printf("%-18s", "M x N x K");
+        for (int b = 3; b < 5; b++) if (bes[b]) printf(" %9s:reg %9s:buf", bes[b]->name, bes[b]->name);
+        printf("\n");
+        for (int s = 0; s < 6; s++) {
+            size_t M = sm[s][0], N = sm[s][1], K = sm[s][2];
+            uint8_t *A = malloc(M * K), *B = malloc(N * K); float *C = malloc(M * N * 4);
+            for (size_t i = 0; i < M * K; i++) A[i] = (uint8_t)(rand() & 0x77);
+            for (size_t i = 0; i < N * K; i++) B[i] = (uint8_t)(rand() & 0x77);
+            char lbl[32]; snprintf(lbl, sizeof lbl, "%zux%zux%zu", M, N, K);
+            printf("%-18s", lbl);
+            for (int b = 3; b < 5; b++) {
+                if (!bes[b]) continue;
+                for (int m = 0; m < 2; m++) {
+                    setenv("FP8_SMALLM_MODE", m ? "buf" : "reg", 1);
+                    double flop = 2.0 * M * N * K, t;
+                    TIME(t, (int)fmax(1, 1e8 / flop), bes[b]->gemm_nt(FP8_E4M3, FP8_E4M3, M, N, K, 1, A, K, B, K, C, N));
+                    printf(" %13.1f", flop / t * 1e-9);
+                }
+            }
+            unsetenv("FP8_SMALLM_MODE");
+            printf("\n");
+            free(A); free(B); free(C);
+        }
+    }
+#endif
     int T = fp8_num_cpus();
     if (T > 1) {
         const fp8_backend *be = fp8_backend_best();

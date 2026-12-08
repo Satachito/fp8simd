@@ -42,7 +42,8 @@ A と B の形式は別々に指定可（例: 重み E4M3 × 勾配 E5M2）。`a
 | neon_bf16 (AArch64 + BF16 + FHM) | 同上 | 同上 | dot / GEMV: スケール付き FP16 を **FMLAL/FMLAL2** に直接（FP16×FP16→FP32 で積は厳密）。GEMM は K ペアパネル＋ **BFDOT** 8×8。実行時検出（Linux: HWCAP2_BF16+HWCAP_ASIMDFHM、macOS: hw.optional.arm.FEAT_BF16/FEAT_FHM）。C4A (Neoverse V2)、Apple M2 以降で有効 |
 
 全バックエンド共通で、M ≤ 24 の GEMM（LLM のトークン生成のような GEMV 的形状）は B をパックせず、
-A の行だけを一度展開して L1 に置き、B は FP8 のまま読んで**レジスタ内で展開して即積和**します（B 2 行 × A 最大 4 行のブロック）。
+A の行だけを一度展開して L1 に置き、B は FP8 のまま読みます。B 2 行 × A 最大 4 行のブロックで、
+x86 と Arm の M ≤ 4 では **B をレジスタ内で展開して即積和**、Arm の M > 4 では B の K チャンク（512 要素）を一度だけ L1 に展開して A の全行で再利用します（`FP8_SMALLM_MODE=reg|buf` で切り替え可）。
 E4M3 の NaN（S.1111.111）はスケール付き FP16 では有限値になってしまうので、行ごとのバイト走査で検出し、該当する出力を NaN にします。
 
 GEMM は `fp8_set_num_threads()` / `FP8_THREADS` で並列化します（パッキングとタイル計算の両方。小さい問題は自動で少ないスレッド数になります）。
