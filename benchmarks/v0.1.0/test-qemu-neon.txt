@@ -1,0 +1,15 @@
+[scalar] decode: all 256 codes, lengths 1..300, offsets 0..3
+[scalar] encode: tails (lengths 1..300)
+[scalar] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[scalar] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 5.22e-07
+[neon] decode: all 256 codes, lengths 1..300, offsets 0..3
+[neon] encode: tails (lengths 1..300)
+[neon] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[neon] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 3.7e-07
+ALL PASSED
+
+real	6m15.725s
+user	24m22.766s
+sys	0m0.074s

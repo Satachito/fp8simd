@@ -1,0 +1,22 @@
+[ref] spot values
+[ref] encode vs oracle, exhaustive over 2^32/1 patterns x 2 formats x 2 modes
+[scalar] decode: all 256 codes, lengths 1..300, offsets 0..3
+[scalar] encode: tails (lengths 1..300)
+[scalar] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[scalar] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 5.22e-07
+[avx2] decode: all 256 codes, lengths 1..300, offsets 0..3
+[avx2] encode: tails (lengths 1..300)
+[avx2] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[avx2] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 3.7e-07
+[avx512] decode: all 256 codes, lengths 1..300, offsets 0..3
+[avx512] encode: tails (lengths 1..300)
+[avx512] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[avx512] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 4.7e-07
+ALL PASSED
+
+real	1m44.280s
+user	6m50.119s
+sys	0m0.051s

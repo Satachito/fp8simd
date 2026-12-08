@@ -1,0 +1,6 @@
+build/
+build-*/
+gcp_results/
+*.o
+*.a
+.DS_Store

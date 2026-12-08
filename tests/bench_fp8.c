@@ -1,0 +1,68 @@
+/* Throughput benchmark: every available backend vs the scalar (LUT) baseline. */
+#define _POSIX_C_SOURCE 199309L
+#include "../src/fp8.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <math.h>
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static volatile float sink;
+
+#define TIME(best, reps, stmt) do { best = 1e30; for (int r_ = 0; r_ < 5; r_++) { double t0_ = now(); \
+    for (int i_ = 0; i_ < (reps); i_++) { stmt; } double t_ = (now() - t0_) / (reps); if (t_ < best) best = t_; } } while (0)
+
+int main(int argc, char **argv)
+{
+    const fp8_backend *bes[] = {fp8_backend_scalar(), fp8_backend_avx2(), fp8_backend_avx512(), fp8_backend_neon(), fp8_backend_neon_bf16()};
+    const size_t n = 1 << 16;  /* conversion size: fits in L2 */
+    uint8_t *q = malloc(n); float *f = malloc(n * 4); uint16_t *h = malloc(n * 2);
+    srand(3);
+    for (size_t i = 0; i < n; i++) { f[i] = (float)((rand() / (double)RAND_MAX - 0.5) * 100); q[i] = (uint8_t)(rand() & 0x77); }
+    double base[8] = {0};
+    printf("%-8s %12s %12s %12s %12s   (Gelem/s, n=%zu, E4M3)\n", "backend", "fp8->f32", "fp8->bf16", "f32->fp8", "dot", n);
+    for (int b = 0; b < 5; b++) {
+        const fp8_backend *be = bes[b]; if (!be) continue;
+        double t1, t2, t3, t4;
+        TIME(t1, 200, be->to_f32(FP8_E4M3, q, f + 0, n));
+        TIME(t2, 200, be->to_bf16(FP8_E4M3, q, h, n));
+        for (size_t i = 0; i < n; i++) f[i] = (float)((i * 2654435761u % 1000) / 10.0 - 50);
+        TIME(t3, 200, be->from_f32(FP8_E4M3, f, q, n, 1));
+        TIME(t4, 200, sink = be->dot(FP8_E4M3, q, FP8_E4M3, q + n / 2, n / 2));
+        double g[4] = {n / t1 * 1e-9, n / t2 * 1e-9, n / t3 * 1e-9, n / 2 / t4 * 1e-9};
+        if (b == 0) memcpy(base, g, sizeof g);
+        printf("%-8s", be->name);
+        for (int k = 0; k < 4; k++) printf(" %6.2f (x%3.0f)", g[k], g[k] / base[k]);
+        printf("\n");
+    }
+
+    size_t shapes[][3] = {{256, 256, 256}, {512, 512, 512}, {1024, 1024, 1024}, {1, 4096, 4096}, {16, 4096, 4096}};
+    int nshape = argc > 1 ? atoi(argv[1]) : 5;
+    printf("\nGEMM C = A(MxK) * B(NxK)^T, E4M3 x E4M3 -> FP32, single thread, GFLOP/s (incl. packing)\n");
+    printf("%-18s", "M x N x K");
+    for (int b = 0; b < 5; b++) if (bes[b]) printf(" %16s", bes[b]->name);
+    printf("\n");
+    for (int s = 0; s < nshape; s++) {
+        size_t M = shapes[s][0], N = shapes[s][1], K = shapes[s][2];
+        uint8_t *A = malloc(M * K), *B = malloc(N * K); float *C = malloc(M * N * 4);
+        for (size_t i = 0; i < M * K; i++) A[i] = (uint8_t)(rand() & 0x77);
+        for (size_t i = 0; i < N * K; i++) B[i] = (uint8_t)(rand() & 0x77);
+        char lbl[32]; snprintf(lbl, sizeof lbl, "%zux%zux%zu", M, N, K);
+        printf("%-18s", lbl);
+        double g0 = 0;
+        for (int b = 0; b < 5; b++) {
+            const fp8_backend *be = bes[b]; if (!be) continue;
+            double flop = 2.0 * M * N * K, t;
+            int reps = (int)fmax(1, 2e8 / flop / (b == 0 ? 20 : 1));
+            if (b == 0 && flop > 1e9) { double t0 = now(); be->gemm_nt(FP8_E4M3, FP8_E4M3, M, N, K, 1, A, K, B, K, C, N); t = now() - t0; }
+            else TIME(t, reps, be->gemm_nt(FP8_E4M3, FP8_E4M3, M, N, K, 1, A, K, B, K, C, N));
+            double g = flop / t * 1e-9;
+            if (b == 0) g0 = g;
+            printf("   %6.1f (x%4.0f)", g, g / g0);
+        }
+        printf("\n");
+        free(A); free(B); free(C);
+    }
+    return 0;
+}
