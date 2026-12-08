@@ -165,6 +165,10 @@ static void test_backend(const fp8_backend *be)
         for (size_t i = 0; i < M * lda; i++) { uint8_t c; do c = rand(); while (isnan(fp8_ref_to_f32(fa, c)) || isinf(fp8_ref_to_f32(fa, c)) || fabsf(fp8_ref_to_f32(fa, c)) > 64); A[i] = c; }
         for (size_t i = 0; i < N * ldb; i++) { uint8_t c; do c = rand(); while (isnan(fp8_ref_to_f32(fb, c)) || isinf(fp8_ref_to_f32(fb, c)) || fabsf(fp8_ref_to_f32(fb, c)) > 64); B[i] = c; }
         be->gemm_nt(fa, fb, M, N, K, alpha, A, lda, B, ldb, C, ldc);
+        float *C2 = malloc(M * ldc * 4);
+        fp8_packed_b *PB = fp8_pack_b(be, fb, N, K, B, ldb, (trial & 4) ? FP8_PACK_GEMM : 0);
+        fp8_gemm_packed(fa, M, A, lda, PB, alpha, C2, ldc);
+        fp8_packed_free(PB);
         for (size_t i = 0; i < M; i++)
             for (size_t j = 0; j < N; j++) {
                 double s = 0, sa = 0;
@@ -178,9 +182,10 @@ static void test_backend(const fp8_backend *be)
                 if (e1 > worst) worst = e1;
                 if (e2 > worst) worst = e2;
                 CHECK(fabs(C[i * ldc + j] - alpha * s) <= fabs(alpha) * tol, "%s gemm M%zu N%zu K%zu (%zu,%zu) got %g want %g", be->name, M, N, K, i, j, C[i * ldc + j], alpha * s);
+                CHECK(fabs(C2[i * ldc + j] - alpha * s) <= fabs(alpha) * tol, "%s gemm_packed M%zu N%zu K%zu (%zu,%zu) got %g want %g", be->name, M, N, K, i, j, C2[i * ldc + j], alpha * s);
                 CHECK(fabs(be->dot(fa, A + i * lda, fb, B + j * ldb, K) - s) <= tol, "%s dot K%zu", be->name, K);
             }
-        free(A); free(B); free(C);
+        free(A); free(B); free(C); free(C2);
     }
     printf("  worst relative error (|err| / sum|a*b|): %.3g\n", worst);
 
@@ -198,17 +203,24 @@ static void test_backend(const fp8_backend *be)
         if (fa) { A[1 * K + 9] = 0x7C; A[3 * K + 11] = 0xFC; }
         if (fb && (trial & 8)) for (size_t k = 0; k < K; k++) B[6 * K + k] = 0;  /* Inf * 0 = NaN in row 3 */
         be->gemm_nt(fa, fb, M, N, K, 1.0f, A, K, B, K, C, N);
+        float *C2 = malloc(M * N * 4);
+        fp8_packed_b *PB = fp8_pack_b(be, fb, N, K, B, K, FP8_PACK_GEMM);
+        fp8_gemm_packed(fa, M, A, K, PB, 1.0f, C2, N);
+        fp8_packed_free(PB);
         for (size_t i = 0; i < M; i++)
             for (size_t j = 0; j < N; j++) {
                 double s = 0;
                 for (size_t k = 0; k < K; k++)
                     s += (double)fp8_ref_to_f32(fa, A[i * K + k]) * fp8_ref_to_f32(fb, B[j * K + k]);
-                float g = C[i * N + j], d = be->dot(fa, A + i * K, fb, B + j * K, K);
+                float g = C[i * N + j], d = be->dot(fa, A + i * K, fb, B + j * K, K), g2 = C2[i * N + j];
+                if (isnan(s)) CHECK(isnan(g2), "%s packed special: want NaN (%zu,%zu) got %g", be->name, i, j, g2);
+                else if (isinf(s)) CHECK(g2 == (float)s, "%s packed special: want %g got %g", be->name, s, g2);
+                else CHECK(fabs(g2 - s) <= 1e-5 * fabs(s) + 1e-3, "%s packed special finite (%zu,%zu)", be->name, i, j);
                 if (isnan(s)) { CHECK(isnan(g) && isnan(d), "%s special: want NaN (%zu,%zu) got %g / %g", be->name, i, j, g, d); }
                 else if (isinf(s)) { CHECK(g == (float)s && d == (float)s, "%s special: want %g (%zu,%zu) got %g / %g", be->name, s, i, j, g, d); }
                 else { CHECK(fabs(g - s) <= 1e-5 * fabs(s) + 1e-3 && fabs(d - s) <= 1e-5 * fabs(s) + 1e-3, "%s special finite (%zu,%zu)", be->name, i, j); }
             }
-        free(A); free(B); free(C);
+        free(A); free(B); free(C); free(C2);
     }
 }
 

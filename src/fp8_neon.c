@@ -154,12 +154,17 @@ static void ne_from_f32(fp8_format f, const float *s, uint8_t *d, size_t n, int 
 
 static inline void dec16_h(fp8_format f, uint8x16_t v, uint16x8_t *h0, uint16x8_t *h1)
 {
-    const uint8x16_t z = vdupq_n_u8(0);
-    uint16x8_t w0 = vreinterpretq_u16_u8(vzip1q_u8(z, v)), w1 = vreinterpretq_u16_u8(vzip2q_u8(z, v));
-    if (f == FP8_E5M2) { *h0 = w0; *h1 = w1; return; }
-    const uint16x8_t sm = vdupq_n_u16(0x8000);
-    *h0 = vsriq_n_u16(w0, vbicq_u16(w0, sm), 1);   /* keep bit15 (sign), insert mag<<7 */
-    *h1 = vsriq_n_u16(w1, vbicq_u16(w1, sm), 1);
+    if (f == FP8_E5M2) {   /* E5M2 is the top byte of FP16 */
+        *h0 = vshll_n_u8(vget_low_u8(v), 8);
+        *h1 = vshll_high_n_u8(v, 8);
+        return;
+    }
+    /* E4M3: signed widen-shift puts sign in bits 15 and 14 (bit 14 = sign-extension), mag<<7 below;
+     * clearing bit 14 gives s<<15 | mag<<7.  2 instructions per 8 elements. */
+    int8x16_t sv = vreinterpretq_s8_u8(v);
+    const uint16x8_t b14 = vdupq_n_u16(0x4000);
+    *h0 = vbicq_u16(vreinterpretq_u16_s16(vshll_n_s8(vget_low_s8(sv), 7)), b14);
+    *h1 = vbicq_u16(vreinterpretq_u16_s16(vshll_high_n_s8(sv, 7)), b14);
 }
 static inline void dec16_hf32(fp8_format f, uint8x16_t v, float32x4_t y[4])
 {
@@ -230,8 +235,7 @@ static float ne_dot(fp8_format fa, const uint8_t *a, fp8_format fb, const uint8_
  *   reg : decode B in registers right before use (best when M <= 4: one A block, no store/load)
  *   buf : decode a K-chunk of a B row pair once into an L1 buffer and reuse it for all M rows
  *         (avoids re-decoding B for every 4-row block of A; matters when FCVTL is slow, e.g. N1)
- * Default (from GCP measurements): neon_bf16 reg up to M=16, neon buf from M=8.
- * Env FP8_SMALLM_MODE=reg|buf forces one (for tuning). */
+ * Default: reg (GCP measurements, see CHANGELOG v0.3.1).  Env FP8_SMALLM_MODE=reg|buf forces one. */
 #define SMALL_M 24
 #define KCH 512
 #if USE_FHM
@@ -355,6 +359,7 @@ void blk_buf(const int MB, const adec_t *A, size_t Kq, const adec_t *bt0, const 
 typedef struct {
     fp8_format fb; size_t M, N, K, Kq, ldb, ldc; float scale; int buf;
     const adec_t *Ad; const uint8_t *anan, *B; float *C;
+    const uint8_t *bnan;     /* pre-computed per-row NaN flags (packed B) or NULL */
 } gemv_ctx;
 
 #define DISPATCH_MB(mb, CALL) switch (mb) { case 1: CALL(1); break; case 2: CALL(2); break; \
@@ -370,7 +375,9 @@ static void gemv_range(void *vp, size_t pb, size_t pe)   /* units = pairs of B r
         size_t j = 2 * p;
         int nb = j + 1 < g->N ? 2 : 1;
         const uint8_t *b0 = g->B + j * g->ldb, *b1 = nb == 2 ? b0 + g->ldb : b0;
-        int bn0 = has_nan(g->fb, b0, g->K), bn1 = nb == 2 && has_nan(g->fb, b1, g->K);
+        int bn0, bn1;
+        if (g->bnan) { bn0 = g->bnan[j]; bn1 = nb == 2 && g->bnan[j + 1]; }
+        else { bn0 = has_nan(g->fb, b0, g->K); bn1 = nb == 2 && has_nan(g->fb, b1, g->K); }
         if (!g->buf) {
             for (size_t i = 0; i < g->M; i += 4) {
                 int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
@@ -390,14 +397,8 @@ static void gemv_range(void *vp, size_t pb, size_t pe)   /* units = pairs of B r
         memset(acc, 0, g->M * 2 * sizeof(float));
         for (size_t k0 = 0; k0 < g->K; k0 += KCH) {
             size_t kn = g->K - k0 < KCH ? g->K - k0 : KCH, n16 = (kn + 15) & ~(size_t)15;
-#if USE_FHM
             dec_row(g->fb, b0 + k0, bt, kn, n16);
             dec_row(g->fb, b1 + k0, bt + KCH, kn, n16);
-#else       /* baseline: TBL decode (exact, unscaled) was faster than FCVTL for buffering on N1 / V2 */
-            ne_to_f32(g->fb, b0 + k0, bt, kn);
-            ne_to_f32(g->fb, b1 + k0, bt + KCH, kn);
-            for (size_t k = kn; k < n16; k++) bt[k] = bt[KCH + k] = 0.f;
-#endif
             for (size_t i = 0; i < g->M; i += 4) {
                 int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
                 const adec_t *a = g->Ad + i * g->Kq + k0;
@@ -417,21 +418,28 @@ static void gemv_range(void *vp, size_t pb, size_t pe)   /* units = pairs of B r
     free(bt); free(acc);
 }
 
+/* Kl: elements to run over (== K, or the zero-padded row length for packed B); bnan: optional flags */
+static void ne_gemm_smallm_ex(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, size_t Kl,
+                              float alpha, const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
+                              float *C, size_t ldc, const uint8_t *bnan)
+{
+    size_t Kq = (Kl + 15) / 16 * 16;
+    const char *mode = getenv("FP8_SMALLM_MODE");
+    /* GCP v0.3.0 / v0.3.1: reg is as fast or faster than buf for every M <= 24 on C4A and T2A
+     * (buf only ties at M=24), so reg is the default; buf stays available for tuning. */
+    int buf = (mode && *mode) ? !strcmp(mode, "buf") : 0;
+    adec_t *Ad = malloc(M * Kq * sizeof(adec_t) + 64);
+    uint8_t *anan = malloc(M + 1);
+    for (size_t i = 0; i < M; i++) { dec_row(fa, A + i * lda, Ad + i * Kq, K, Kq); anan[i] = (uint8_t)has_nan(fa, A + i * lda, K); }
+    gemv_ctx g = {fb, M, N, Kl, Kq, ldb, ldc, alpha * fmt_scale(fa, fb), buf, Ad, anan, B, C, bnan};
+    fp8_parallel_for((N + 1) / 2, fp8_grain(2 * M * K, 16), gemv_range, &g);
+    free(Ad); free(anan);
+}
 static void ne_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
                            const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
                            float *C, size_t ldc)
 {
-    size_t Kq = (K + 15) / 16 * 16;
-    const char *mode = getenv("FP8_SMALLM_MODE");
-    /* crossover measured on GCP (v0.3.0): FMLAL path (C4A) reg wins up to M=16; FCVTL path (T2A) buf wins from M=8 */
-    int buf = (mode && *mode) ? !strcmp(mode, "buf") : (USE_FHM ? M > 16 : M >= 8);
-    adec_t *Ad = malloc(M * Kq * sizeof(adec_t) + 64);
-    uint8_t *anan = malloc(M + 1);
-    for (size_t i = 0; i < M; i++) { dec_row(fa, A + i * lda, Ad + i * Kq, K, Kq); anan[i] = (uint8_t)has_nan(fa, A + i * lda, K); }
-    float sc = (USE_FHM || !buf) ? fmt_scale(fa, fb) : fmt_scale(fa, FP8_E5M2);  /* TBL-decoded B is unscaled */
-    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha * sc, buf, Ad, anan, B, C};
-    fp8_parallel_for((N + 1) / 2, fp8_grain(2 * M * K, 16), gemv_range, &g);
-    free(Ad); free(anan);
+    ne_gemm_smallm_ex(fa, fb, M, N, K, K, alpha, A, lda, B, ldb, C, ldc, NULL);
 }
 
 /* ---- large M: packed panels, 8x8 tiles, parallel over B panels ---- */
@@ -579,6 +587,33 @@ static void ne_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t 
     free(Ap); free(Bp);
 }
 
+static void ne_pack_panels(fp8_packed_b *P)
+{
+    size_t Kp = KPAD(P->K), Np = (P->N + 7) / 8 * 8;
+    P->panel_bytes = (Np * Kp + 16) * sizeof(ELEM_T);
+    P->panels = calloc(Np * Kp + 16, sizeof(ELEM_T));
+    if (!P->panels) { P->panel_bytes = 0; return; }
+    pack_ctx pb = {P->f, P->raw, P->ldk, P->K, Kp, P->panels};
+    fp8_parallel_for(P->N, fp8_grain(P->K * 16, 8), PACK_RANGE, &pb);
+}
+static void ne_gemm_packed(fp8_format fa, size_t M, const uint8_t *A, size_t lda,
+                           const fp8_packed_b *P, float alpha, float *C, size_t ldc)
+{
+    size_t N = P->N, K = P->K;
+    if (M <= SMALL_M) {   /* zero-padded rows: no tails; NaN flags pre-computed */
+        ne_gemm_smallm_ex(fa, P->f, M, N, K, P->ldk, alpha, A, lda, P->raw, P->ldk, C, ldc, P->nan);
+        return;
+    }
+    if (!P->panels) { ne_gemm_nt(fa, P->f, M, N, K, alpha, A, lda, P->raw, P->ldk, C, ldc); return; }
+    size_t Kp = KPAD(K), Mp = (M + 7) / 8 * 8, Np = (N + 7) / 8 * 8;
+    ELEM_T *Ap = calloc(Mp * Kp + 16, sizeof(ELEM_T));
+    pack_ctx pa = {fa, A, lda, K, Kp, Ap};
+    fp8_parallel_for(M, fp8_grain(K * 16, 8), PACK_RANGE, &pa);
+    tile_ctx t = {M, N, Kp, alpha, Ap, P->panels, C, ldc};
+    fp8_parallel_for(Np / 8, fp8_grain(8 * M * Kp, 1), tiles_range, &t);
+    free(Ap);
+}
+
 #ifndef FP8_NEON_BF16
 #if defined(__linux__)
 #include <sys/auxv.h>
@@ -604,12 +639,12 @@ const fp8_backend *fp8_backend_neon_bf16(void)
     return fp8_neon_bf16_impl();
 }
 static const fp8_backend neon_be = {
-    "neon", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt
+    "neon", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt, ne_pack_panels, ne_gemm_packed
 };
 const fp8_backend *fp8_backend_neon(void) { tab_init(); return &neon_be; }
 #else
 static const fp8_backend neon_bf16_be = {
-    "neon_bf16", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt
+    "neon_bf16", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt, ne_pack_panels, ne_gemm_packed
 };
 const fp8_backend *fp8_neon_bf16_impl(void) { tab_init(); return &neon_bf16_be; }
 #endif

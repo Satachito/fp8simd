@@ -68,7 +68,7 @@ int main(int argc, char **argv)
 #ifdef __aarch64__
     {   /* small-M strategies (Arm): decode B in registers per A block vs. once per K-chunk into L1 */
         size_t sm[][3] = {{1, 4096, 4096}, {2, 4096, 4096}, {4, 4096, 4096}, {8, 4096, 4096}, {16, 4096, 4096}, {24, 4096, 4096}};
-        printf("\nsmall-M strategies, single thread, GFLOP/s (default: neon_bf16 reg for M<=16, neon buf for M>=8)\n");
+        printf("\nsmall-M strategies, single thread, GFLOP/s (default: reg)\n");
         printf("%-18s", "M x N x K");
         for (int b = 3; b < 5; b++) if (bes[b]) printf(" %9s:reg %9s:buf", bes[b]->name, bes[b]->name);
         printf("\n");
@@ -94,6 +94,37 @@ int main(int argc, char **argv)
         }
     }
 #endif
+    {   /* pre-packed weights vs. plain gemm_nt (best backend) */
+        const fp8_backend *be = fp8_backend_best();
+        size_t ps[][3] = {{1, 4096, 4096}, {4, 4096, 4096}, {16, 4096, 4096}, {64, 4096, 4096}, {256, 4096, 4096}};
+        int Tn = fp8_num_cpus();
+        printf("\npre-packed B (%s), GFLOP/s: gemm_nt | packed FP8 (1 B/w) | packed + panels (FP8_PACK_GEMM)\n", be->name);
+        for (int th = 0; th < 2; th++) {
+            if (th && Tn == 1) break;
+            fp8_set_num_threads(th ? Tn : 1);
+            printf("  %d thread(s)\n", th ? Tn : 1);
+            for (int s = 0; s < 5; s++) {
+                size_t M = ps[s][0], N = ps[s][1], K = ps[s][2];
+                uint8_t *A = malloc(M * K), *B = malloc(N * K); float *C = malloc(M * N * 4);
+                for (size_t i = 0; i < M * K; i++) A[i] = (uint8_t)(rand() & 0x77);
+                for (size_t i = 0; i < N * K; i++) B[i] = (uint8_t)(rand() & 0x77);
+                fp8_packed_b *P0 = fp8_pack_b(be, FP8_E4M3, N, K, B, K, 0);
+                fp8_packed_b *P1 = fp8_pack_b(be, FP8_E4M3, N, K, B, K, FP8_PACK_GEMM);
+                double flop = 2.0 * M * N * K, t0, t1, t2;
+                int reps = (int)fmax(1, 2e8 / flop);
+                TIME(t0, reps, be->gemm_nt(FP8_E4M3, FP8_E4M3, M, N, K, 1, A, K, B, K, C, N));
+                TIME(t1, reps, fp8_gemm_packed(FP8_E4M3, M, A, K, P0, 1, C, N));
+                TIME(t2, reps, fp8_gemm_packed(FP8_E4M3, M, A, K, P1, 1, C, N));
+                char lbl[32]; snprintf(lbl, sizeof lbl, "%zux%zux%zu", M, N, K);
+                printf("  %-16s %8.1f | %8.1f | %8.1f   (packed sizes %.0f / %.0f MiB)\n", lbl,
+                       flop / t0 * 1e-9, flop / t1 * 1e-9, flop / t2 * 1e-9,
+                       fp8_packed_bytes(P0) / 1048576.0, fp8_packed_bytes(P1) / 1048576.0);
+                fp8_packed_free(P0); fp8_packed_free(P1);
+                free(A); free(B); free(C);
+            }
+        }
+        fp8_set_num_threads(1);
+    }
     int T = fp8_num_cpus();
     if (T > 1) {
         const fp8_backend *be = fp8_backend_best();

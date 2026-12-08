@@ -32,6 +32,7 @@ uint8_t fp8_ref_from_f32(fp8_format f, float x, int saturate);
 uint16_t fp8_ref_to_bf16(fp8_format f, uint8_t v);
 
 /* ---- backend interface ---- */
+struct fp8_packed_b;
 typedef struct fp8_backend {
     const char *name;
     void  (*to_f32)(fp8_format f, const uint8_t *src, float *dst, size_t n);
@@ -44,7 +45,34 @@ typedef struct fp8_backend {
     void  (*gemm_nt)(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K,
                      float alpha, const uint8_t *A, size_t lda,
                      const uint8_t *B, size_t ldb, float *C, size_t ldc);
+    /* optional (NULL = generic fallback): build wide panels for large-M GEMM, and GEMM on packed B */
+    void  (*pack_panels)(struct fp8_packed_b *P);
+    void  (*gemm_packed)(fp8_format fa, size_t M, const uint8_t *A, size_t lda,
+                         const struct fp8_packed_b *P, float alpha, float *C, size_t ldc);
 } fp8_backend;
+
+/* ---- pre-packed weights (B operand of gemm_nt) ----
+ * Pack once, reuse for every call.  Always keeps B as FP8 (1 byte/weight): rows padded with zeros
+ * to a multiple of 64 and per-row "contains E4M3 NaN" flags, so the small-M (GEMV) kernels have no
+ * tail handling and no NaN scan.  With FP8_PACK_GEMM the backend also stores its wide panel format
+ * (BF16 or FP32, 2-4 bytes/weight) so large-M GEMM skips packing B on every call. */
+enum { FP8_PACK_GEMM = 1 };
+typedef struct fp8_packed_b {
+    const struct fp8_backend *be;
+    fp8_format f;
+    size_t N, K, ldk;        /* ldk = K rounded up to 64 */
+    uint8_t *raw;            /* N x ldk FP8, zero padded */
+    uint8_t *nan;            /* N flags */
+    void   *panels;          /* backend-specific (optional) */
+    size_t  panel_bytes;
+} fp8_packed_b;
+fp8_packed_b *fp8_pack_b(const struct fp8_backend *be, fp8_format fb, size_t N, size_t K,
+                         const uint8_t *B, size_t ldb, unsigned flags);
+/* C[MxN] = alpha * A[MxK] * B^T with B pre-packed */
+void   fp8_gemm_packed(fp8_format fa, size_t M, const uint8_t *A, size_t lda,
+                       const fp8_packed_b *P, float alpha, float *C, size_t ldc);
+size_t fp8_packed_bytes(const fp8_packed_b *P);
+void   fp8_packed_free(fp8_packed_b *P);
 
 const fp8_backend *fp8_backend_scalar(void);
 const fp8_backend *fp8_backend_avx2(void);    /* NULL if not compiled in / not supported */

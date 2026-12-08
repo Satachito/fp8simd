@@ -319,5 +319,5 @@ static void a2_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t 
 }
 
 const fp8_backend fp8_avx2_be = {
-    "avx2", a2_to_f32, a2_to_bf16, a2_from_f32, a2_dot, a2_gemm_nt
+    "avx2", a2_to_f32, a2_to_bf16, a2_from_f32, a2_dot, a2_gemm_nt, NULL, NULL
 };

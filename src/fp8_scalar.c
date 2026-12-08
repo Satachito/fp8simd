@@ -130,7 +130,7 @@ static void sc_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t 
 }
 
 static const fp8_backend scalar_be = {
-    "scalar", sc_to_f32, sc_to_bf16, sc_from_f32, sc_dot, sc_gemm_nt
+    "scalar", sc_to_f32, sc_to_bf16, sc_from_f32, sc_dot, sc_gemm_nt, NULL, NULL
 };
 const fp8_backend *fp8_backend_scalar(void) { lut_init(); return &scalar_be; }
 
@@ -201,4 +201,41 @@ void fp8_parallel_for(size_t n, size_t grain, fp8_range_fn fn, void *ctx)
     pf_worker(&jobs[0]);
     for (size_t t = started; t < T; t++) pf_worker(&jobs[t]);   /* thread creation failed: run inline */
     for (size_t t = 1; t < started; t++) pthread_join(th[t], NULL);
+}
+
+/* ---------------- pre-packed B (generic part) ---------------- */
+fp8_packed_b *fp8_pack_b(const fp8_backend *be, fp8_format fb, size_t N, size_t K,
+                         const uint8_t *B, size_t ldb, unsigned flags)
+{
+    fp8_packed_b *P = calloc(1, sizeof *P);
+    if (!P) return NULL;
+    P->be = be; P->f = fb; P->N = N; P->K = K; P->ldk = (K + 63) / 64 * 64;
+    if (!P->ldk) P->ldk = 64;
+    P->raw = aligned_alloc(64, N * P->ldk + 64);
+    P->nan = malloc(N + 1);
+    if (!P->raw || !P->nan) { fp8_packed_free(P); return NULL; }
+    for (size_t j = 0; j < N; j++) {
+        memcpy(P->raw + j * P->ldk, B + j * ldb, K);
+        memset(P->raw + j * P->ldk + K, 0, P->ldk - K);
+        int nan = 0;
+        if (fb == FP8_E4M3) for (size_t k = 0; k < K; k++) nan |= (B[j * ldb + k] & 0x7F) == 0x7F;
+        P->nan[j] = (uint8_t)nan;
+    }
+    if ((flags & FP8_PACK_GEMM) && be->pack_panels) be->pack_panels(P);
+    return P;
+}
+void fp8_gemm_packed(fp8_format fa, size_t M, const uint8_t *A, size_t lda,
+                     const fp8_packed_b *P, float alpha, float *C, size_t ldc)
+{
+    if (P->be->gemm_packed) P->be->gemm_packed(fa, M, A, lda, P, alpha, C, ldc);
+    else P->be->gemm_nt(fa, P->f, M, P->N, P->K, alpha, A, lda, P->raw, P->ldk, C, ldc);
+}
+size_t fp8_packed_bytes(const fp8_packed_b *P)
+{
+    return P ? P->N * P->ldk + P->N + P->panel_bytes : 0;
+}
+void fp8_packed_free(fp8_packed_b *P)
+{
+    if (!P) return;
+    free(P->raw); free(P->nan); free(P->panels); free(P);
 }

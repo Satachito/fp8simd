@@ -3,6 +3,30 @@
 各バージョンのベンチマーク結果は `benchmarks/<version>/` に置いています。
 （GFLOP/s は単一スレッド・パッキング込み、倍率はスカラー実装比）
 
+## v0.4.0 — 2026-12-08 (pre-packed weights)
+- **重みの事前パック API**：`fp8_pack_b()` / `fp8_gemm_packed()` / `fp8_packed_bytes()` / `fp8_packed_free()`
+  - B を FP8（1 バイト/重み）のまま、行を 64 の倍数まで 0 詰めし、行ごとの E4M3 NaN フラグを事前計算 → 小 M カーネルから末尾処理と NaN 走査が消える
+  - `FP8_PACK_GEMM` を付けると、バックエンドのパネル形式（AVX-512 / NEON+BF16 は BF16、NEON は FP32）も保持 → 大きい M で毎回の B パッキングを省略
+  - AVX-512 / NEON / NEON+BF16 は専用実装、scalar / AVX2 は gemm_nt への汎用フォールバック
+- Arm の E4M3 デコードを 16 要素あたり 6 → 4 命令に短縮（符号付き SSHLL #7 で符号を bit15/14 に広げ、BIC で bit14 を消す）。E5M2 は USHLL #8
+- Arm 小 M の既定を全 M で `reg` に統一（v0.3.1 の実測で buf が勝つ M がなかったため）。v0.3.1 の「neon の buf で TBL デコード」は遅かったので取り消し
+- テスト：パック版 GEMM も参照と照合（パネルあり/なし、NaN/Inf を含む）。x86 全 2^32 合格、NEON / NEON+BF16（qemu -cpu max）全 2^32 合格
+- ベンチ：「pre-packed B」表を追加（gemm_nt / パック FP8 / パック + パネル、1 スレッドと全コア）
+
+開発 VM（Xeon 4 vCPU、avx512、`benchmarks/v0.4.0/dev-vm-xeon-avx512.txt`）での事前パックの効果：
+
+| 形状 | gemm_nt | パック + パネル（1T） | gemm_nt（4T） | パック + パネル（4T） |
+|---|---|---|---|---|
+| 64×4096×4096 | 38 | 94 | 68 | 248 |
+| 256×4096×4096 | 75 | 101 | 182 | 369 |
+| 1×4096×4096 | 26〜38 | 37 | 69 | 71 |
+
+x86 の GEMV は既にメモリ帯域に近く、パックの効果は小さい。Arm 実機は次回の GCP 実行で確認。
+
+## v0.3.1 の GCP 実測（`benchmarks/v0.3.1/gcp-us-central1.txt`）
+- small-M 表では、C4A・T2A とも M ≤ 24 のすべてで reg ≥ buf。T2A の buf は TBL にして悪化（M=16 で 7.3、v0.3.0 の FCVTL 版は 7.6）
+- T2A の 16×4096²（既定経路）は 7.3。reg は 7.8 だった → v0.4.0 で既定を reg に変更
+
 ## v0.3.1 — 2026-12-08 (small-M tuning from GCP data)
 - 小 M の切り替え点を v0.3.0 の GCP 実測から決定：neon_bf16（FMLAL）は M ≤ 16 で reg、neon（FCVTL+FMA）は M ≥ 8 で buf
 - neon の buf モードで B のデコードを TBL（厳密・スケールなし）に変更。v0.1.0 の TBL バッファ方式が T2A の 16×4096² で 10 GFLOP/s 出ていた実績による（v0.3.0 の FCVTL バッファは 7.6）
