@@ -230,7 +230,8 @@ static float ne_dot(fp8_format fa, const uint8_t *a, fp8_format fb, const uint8_
  *   reg : decode B in registers right before use (best when M <= 4: one A block, no store/load)
  *   buf : decode a K-chunk of a B row pair once into an L1 buffer and reuse it for all M rows
  *         (avoids re-decoding B for every 4-row block of A; matters when FCVTL is slow, e.g. N1)
- * Default: reg for M <= 4, buf otherwise.  Env FP8_SMALLM_MODE=reg|buf forces one (for tuning). */
+ * Default (from GCP measurements): neon_bf16 reg up to M=16, neon buf from M=8.
+ * Env FP8_SMALLM_MODE=reg|buf forces one (for tuning). */
 #define SMALL_M 24
 #define KCH 512
 #if USE_FHM
@@ -389,8 +390,14 @@ static void gemv_range(void *vp, size_t pb, size_t pe)   /* units = pairs of B r
         memset(acc, 0, g->M * 2 * sizeof(float));
         for (size_t k0 = 0; k0 < g->K; k0 += KCH) {
             size_t kn = g->K - k0 < KCH ? g->K - k0 : KCH, n16 = (kn + 15) & ~(size_t)15;
+#if USE_FHM
             dec_row(g->fb, b0 + k0, bt, kn, n16);
             dec_row(g->fb, b1 + k0, bt + KCH, kn, n16);
+#else       /* baseline: TBL decode (exact, unscaled) was faster than FCVTL for buffering on N1 / V2 */
+            ne_to_f32(g->fb, b0 + k0, bt, kn);
+            ne_to_f32(g->fb, b1 + k0, bt + KCH, kn);
+            for (size_t k = kn; k < n16; k++) bt[k] = bt[KCH + k] = 0.f;
+#endif
             for (size_t i = 0; i < g->M; i += 4) {
                 int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
                 const adec_t *a = g->Ad + i * g->Kq + k0;
@@ -416,11 +423,13 @@ static void ne_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, siz
 {
     size_t Kq = (K + 15) / 16 * 16;
     const char *mode = getenv("FP8_SMALLM_MODE");
-    int buf = (mode && *mode) ? !strcmp(mode, "buf") : M > 4;
+    /* crossover measured on GCP (v0.3.0): FMLAL path (C4A) reg wins up to M=16; FCVTL path (T2A) buf wins from M=8 */
+    int buf = (mode && *mode) ? !strcmp(mode, "buf") : (USE_FHM ? M > 16 : M >= 8);
     adec_t *Ad = malloc(M * Kq * sizeof(adec_t) + 64);
     uint8_t *anan = malloc(M + 1);
     for (size_t i = 0; i < M; i++) { dec_row(fa, A + i * lda, Ad + i * Kq, K, Kq); anan[i] = (uint8_t)has_nan(fa, A + i * lda, K); }
-    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha * fmt_scale(fa, fb), buf, Ad, anan, B, C};
+    float sc = (USE_FHM || !buf) ? fmt_scale(fa, fb) : fmt_scale(fa, FP8_E5M2);  /* TBL-decoded B is unscaled */
+    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha * sc, buf, Ad, anan, B, C};
     fp8_parallel_for((N + 1) / 2, fp8_grain(2 * M * K, 16), gemv_range, &g);
     free(Ad); free(anan);
 }

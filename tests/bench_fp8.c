@@ -68,7 +68,7 @@ int main(int argc, char **argv)
 #ifdef __aarch64__
     {   /* small-M strategies (Arm): decode B in registers per A block vs. once per K-chunk into L1 */
         size_t sm[][3] = {{1, 4096, 4096}, {2, 4096, 4096}, {4, 4096, 4096}, {8, 4096, 4096}, {16, 4096, 4096}, {24, 4096, 4096}};
-        printf("\nsmall-M strategies, single thread, GFLOP/s (default: reg for M<=4, buf otherwise)\n");
+        printf("\nsmall-M strategies, single thread, GFLOP/s (default: neon_bf16 reg for M<=16, neon buf for M>=8)\n");
         printf("%-18s", "M x N x K");
         for (int b = 3; b < 5; b++) if (bes[b]) printf(" %9s:reg %9s:buf", bes[b]->name, bes[b]->name);
         printf("\n");
