@@ -1,5 +1,8 @@
-/* Scalar reference implementation + scalar (LUT-based) backend. */
+/* Scalar reference implementation + scalar (LUT-based) backend + threading helper. */
+#define _GNU_SOURCE
 #include "fp8.h"
+#include <pthread.h>
+#include <unistd.h>
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -159,4 +162,43 @@ const fp8_backend *fp8_backend_best(void)
     if ((b = fp8_backend_neon_bf16())) return b;
     if ((b = fp8_backend_neon())) return b;
     return fp8_backend_scalar();
+}
+
+/* ---------------- threading ---------------- */
+static int g_threads;
+int fp8_num_cpus(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (int)n : 1; }
+int fp8_get_num_threads(void)
+{
+    if (!g_threads) {
+        const char *e = getenv("FP8_THREADS");
+        g_threads = e ? (strcmp(e, "all") ? atoi(e) : fp8_num_cpus()) : 1;
+        if (g_threads < 1) g_threads = 1;
+    }
+    return g_threads;
+}
+void fp8_set_num_threads(int n) { g_threads = n < 1 ? 1 : n; }
+
+typedef struct { fp8_range_fn fn; void *ctx; size_t b, e; } pf_job;
+static void *pf_worker(void *p) { pf_job *j = p; if (j->b < j->e) j->fn(j->ctx, j->b, j->e); return NULL; }
+void fp8_parallel_for(size_t n, size_t grain, fp8_range_fn fn, void *ctx)
+{
+    if (!n) return;
+    if (grain < 1) grain = 1;
+    size_t T = (size_t)fp8_get_num_threads(), maxT = (n + grain - 1) / grain;
+    if (T > maxT) T = maxT;
+    if (T > 256) T = 256;
+    if (T <= 1) { fn(ctx, 0, n); return; }
+    pthread_t th[256]; pf_job jobs[256];
+    size_t chunk = (n + T - 1) / T;
+    for (size_t t = 0; t < T; t++) {
+        jobs[t].fn = fn; jobs[t].ctx = ctx;
+        jobs[t].b = t * chunk < n ? t * chunk : n;
+        jobs[t].e = (t + 1) * chunk < n ? (t + 1) * chunk : n;
+    }
+    size_t started = 1;
+    for (size_t t = 1; t < T; t++, started++)
+        if (pthread_create(&th[t], NULL, pf_worker, &jobs[t])) { started = t; break; }
+    pf_worker(&jobs[0]);
+    for (size_t t = started; t < T; t++) pf_worker(&jobs[t]);   /* thread creation failed: run inline */
+    for (size_t t = 1; t < started; t++) pthread_join(th[t], NULL);
 }

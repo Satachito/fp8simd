@@ -216,46 +216,115 @@ static void kern8x32(size_t kc, const uint16_t *A, const uint16_t *Bp,
     }
 }
 
-/* Small-M path (GEMV-like, e.g. LLM token decode): no packing of B.  Each pair of B
- * rows is decoded once into an L1-resident BF16 buffer and reused for all M rows of A.
- * Element order inside a 64-block is permuted identically for A and B (no reorder op). */
+/* Small-M path (GEMV-like, e.g. LLM token decode): no packing of B.  A rows are decoded
+ * once to BF16 (L1-resident); B is decoded in registers (VPERMI2B) straight from FP8 and fed
+ * to VDPBF16PS.  Element order inside a 64-block is permuted identically for A and B, so the
+ * reorder permute is skipped.  Parallel over pairs of B rows. */
 #define SMALL_M 24
+typedef struct {
+    fp8_format fb; size_t M, N, K, Kq, ldb, ldc; float alpha;
+    const uint16_t *Ab; const uint8_t *B; float *C;
+} gemv_ctx;
+
+static inline __attribute__((always_inline))
+void gemv_blk(const int MB, const tabs_t *tb, const uint16_t *A, size_t Kq,
+              const uint8_t *b0, const uint8_t *b1, size_t K, float out[4][2])
+{
+    __m512 c[4][2][2];
+    for (int r = 0; r < MB; r++) for (int j = 0; j < 2; j++) c[r][j][0] = c[r][j][1] = _mm512_setzero_ps();
+    for (size_t k = 0; k < K; k += 64) {
+        size_t rem = K - k;
+        __mmask64 m = _cvtu64_mask64(rem >= 64 ? ~0ull : (1ull << rem) - 1);
+        __m512i p0, p1, q0, q1;
+        dec64_bf16(tb, _mm512_maskz_loadu_epi8(m, b0 + k), &p0, &p1, 0);
+        dec64_bf16(tb, _mm512_maskz_loadu_epi8(m, b1 + k), &q0, &q1, 0);
+        for (int r = 0; r < MB; r++) {
+            __m512i x0 = _mm512_load_si512(A + r * Kq + k), x1 = _mm512_load_si512(A + r * Kq + k + 32);
+            c[r][0][0] = DP(c[r][0][0], x0, p0); c[r][0][1] = DP(c[r][0][1], x1, p1);
+            c[r][1][0] = DP(c[r][1][0], x0, q0); c[r][1][1] = DP(c[r][1][1], x1, q1);
+        }
+    }
+    for (int r = 0; r < MB; r++)
+        for (int j = 0; j < 2; j++) out[r][j] = _mm512_reduce_add_ps(_mm512_add_ps(c[r][j][0], c[r][j][1]));
+}
+
+static void gemv_range(void *vp, size_t pb, size_t pe)
+{
+    const gemv_ctx *g = vp;
+    tabs_t tb = load_tabs(g->fb);
+    float out[4][2];
+    for (size_t p = pb; p < pe; p++) {
+        size_t j = 2 * p;
+        int nb = j + 1 < g->N ? 2 : 1;
+        const uint8_t *b0 = g->B + j * g->ldb, *b1 = nb == 2 ? b0 + g->ldb : b0;
+        for (size_t i = 0; i < g->M; i += 4) {
+            int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
+            const uint16_t *a = g->Ab + i * g->Kq;
+            switch (mb) {
+            case 1: gemv_blk(1, &tb, a, g->Kq, b0, b1, g->K, out); break;
+            case 2: gemv_blk(2, &tb, a, g->Kq, b0, b1, g->K, out); break;
+            case 3: gemv_blk(3, &tb, a, g->Kq, b0, b1, g->K, out); break;
+            default: gemv_blk(4, &tb, a, g->Kq, b0, b1, g->K, out); break;
+            }
+            for (int r = 0; r < mb; r++) {
+                float *c = g->C + (i + r) * g->ldc + j;
+                c[0] = g->alpha * out[r][0];
+                if (nb == 2) c[1] = g->alpha * out[r][1];
+            }
+        }
+    }
+}
+
 static void x5_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
                            const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
                            float *C, size_t ldc)
 {
-    tabs_t ta = load_tabs(fa), tb = load_tabs(fb);
-    size_t Kq = (K + 63) / 64 * 64, Mp = (M + 3) & ~(size_t)3;
-    uint16_t *Ab = aligned_alloc(64, Mp * Kq * 2), *bt = aligned_alloc(64, 2 * Kq * 2);
-    memset(Ab, 0, Mp * Kq * 2);
-    #define DECROW(T, src, dst) for (size_t k = 0; k < K; k += 64) { size_t r = K - k; \
-        __m512i o0, o1; dec64_bf16(&T, _mm512_maskz_loadu_epi8(_cvtu64_mask64(r >= 64 ? ~0ull : (1ull << r) - 1), (src) + k), &o0, &o1, 0); \
-        _mm512_store_si512((dst) + k, o0); _mm512_store_si512((dst) + k + 32, o1); }
-    for (size_t i = 0; i < M; i++) DECROW(ta, A + i * lda, Ab + i * Kq)
-    for (size_t j = 0; j < N; j += 2) {
-        int nb = N - j >= 2 ? 2 : 1;
-        DECROW(tb, B + j * ldb, bt)
-        if (nb == 2) { DECROW(tb, B + (j + 1) * ldb, bt + Kq) } else memset(bt + Kq, 0, Kq * 2);
-        for (size_t i = 0; i < M; i += 4) {
-            __m512 c[4][2];
-            for (int r = 0; r < 4; r++) c[r][0] = c[r][1] = _mm512_setzero_ps();
-            const uint16_t *a = Ab + i * Kq;
-            for (size_t k = 0; k < Kq; k += 32) {
-                __m512i b0 = _mm512_load_si512(bt + k), b1 = _mm512_load_si512(bt + Kq + k);
-                for (int r = 0; r < 4; r++) {
-                    __m512i x = _mm512_load_si512(a + r * Kq + k);
-                    c[r][0] = DP(c[r][0], x, b0);
-                    c[r][1] = DP(c[r][1], x, b1);
-                }
-            }
-            for (int r = 0; r < 4 && i + r < M; r++) {
-                C[(i + r) * ldc + j] = alpha * _mm512_reduce_add_ps(c[r][0]);
-                if (nb == 2) C[(i + r) * ldc + j + 1] = alpha * _mm512_reduce_add_ps(c[r][1]);
+    tabs_t ta = load_tabs(fa);
+    size_t Kq = (K + 63) / 64 * 64;
+    uint16_t *Ab = aligned_alloc(64, M * Kq * 2 + 64);
+    for (size_t i = 0; i < M; i++)
+        for (size_t k = 0; k < Kq; k += 64) {
+            size_t r = k < K ? K - k : 0;
+            __m512i o0, o1;
+            dec64_bf16(&ta, _mm512_maskz_loadu_epi8(_cvtu64_mask64(r >= 64 ? ~0ull : (1ull << r) - 1), A + i * lda + k), &o0, &o1, 0);
+            _mm512_store_si512(Ab + i * Kq + k, o0); _mm512_store_si512(Ab + i * Kq + k + 32, o1);
+        }
+    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha, Ab, B, C};
+    fp8_parallel_for((N + 1) / 2, fp8_grain(2 * M * K, 16), gemv_range, &g);
+    free(Ab);
+}
+
+/* Large M: pack A/B to BF16 pair panels (in parallel), then tiles in parallel over B panels. */
+typedef struct { fp8_format f; const uint8_t *X; size_t ldx, K, Kp; uint16_t *P; int R; } pack_ctx;
+static void pack_range(void *vp, size_t rb, size_t re)
+{   /* layout [r/R][k/2][r%R][2] */
+    const pack_ctx *c = vp;
+    uint16_t *row = aligned_alloc(64, (c->Kp * 2 + 63) / 64 * 64 + 64);
+    for (size_t r = rb; r < re; r++) {
+        row[c->Kp - 1] = 0;
+        x5_to_bf16(c->f, c->X + r * c->ldx, row, c->K);
+        uint32_t *P = (uint32_t *)(c->P + (r / c->R) * c->Kp * c->R) + (r % c->R);
+        const uint32_t *r32 = (const uint32_t *)row;
+        for (size_t kk = 0; kk < c->Kp / 2; kk++) P[kk * c->R] = r32[kk];
+    }
+    free(row);
+}
+typedef struct { size_t M, N, Kp; float alpha; const uint16_t *Ab, *Bp; float *C; size_t ldc; } tile_ctx;
+static void tiles_range(void *vp, size_t pb, size_t pe)
+{
+    const tile_ctx *t = vp;
+    for (size_t p = pb; p < pe; p++) {
+        size_t jb = p * NR;
+        int nr = (int)(t->N - jb < NR ? t->N - jb : NR);
+        for (size_t kb = 0; kb < t->Kp; kb += KC) {
+            size_t kc = t->Kp - kb < KC ? t->Kp - kb : KC;
+            const uint16_t *P = t->Bp + p * t->Kp * NR + kb * NR;
+            for (size_t ib = 0; ib < t->M; ib += MR) {
+                int mr = (int)(t->M - ib < MR ? t->M - ib : MR);
+                kern8x32(kc, t->Ab + (ib / MR) * t->Kp * MR + kb * MR, P, t->C + ib * t->ldc + jb, t->ldc, t->alpha, kb > 0, mr, nr);
             }
         }
     }
-    #undef DECROW
-    free(Ab); free(bt);
 }
 
 static void x5_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
@@ -267,37 +336,15 @@ static void x5_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t 
     size_t Mp = (M + MR - 1) / MR * MR, Np = (N + NR - 1) / NR * NR;
     uint16_t *Ab = aligned_alloc(64, (Mp * Kp * 2 + 63) / 64 * 64 + 64);
     uint16_t *Bp = aligned_alloc(64, (Np * Kp * 2 + 63) / 64 * 64 + 64);
-    uint16_t *row = aligned_alloc(64, (Kp * 2 + 63) / 64 * 64 + 64);
     memset(Ab, 0, Mp * Kp * 2);
     memset(Bp, 0, Np * Kp * 2);
-    for (size_t i = 0; i < M; i++) {    /* panel layout: [i/8][k/2][i%8][2] */
-        row[Kp - 1] = 0;
-        x5_to_bf16(fa, A + i * lda, row, K);
-        uint32_t *P = (uint32_t *)(Ab + (i / MR) * Kp * MR) + (i % MR);
-        const uint32_t *r32 = (const uint32_t *)row;
-        for (size_t kk = 0; kk < Kp / 2; kk++) P[kk * MR] = r32[kk];
-    }
-    for (size_t j = 0; j < N; j++) {    /* panel layout: [j/32][k/2][j%32][2] */
-        row[Kp - 1] = 0;
-        x5_to_bf16(fb, B + j * ldb, row, K);
-        uint32_t *P = (uint32_t *)(Bp + (j / NR) * Kp * NR) + (j % NR);
-        const uint32_t *r32 = (const uint32_t *)row;
-        for (size_t kk = 0; kk < Kp / 2; kk++) P[kk * NR] = r32[kk];
-    }
-    for (size_t kb = 0; kb < Kp; kb += KC) {
-        size_t kc = Kp - kb < KC ? Kp - kb : KC;
-        for (size_t jb = 0; jb < N; jb += NR) {
-            const uint16_t *P = Bp + (jb / NR) * Kp * NR + kb * NR;
-            int nr = (int)(N - jb < NR ? N - jb : NR);
-            for (size_t ib = 0; ib < M; ib += MR) {
-                int mr = (int)(M - ib < MR ? M - ib : MR);
-                kern8x32(kc, Ab + (ib / MR) * Kp * MR + kb * MR, P, C + ib * ldc + jb, ldc, alpha, kb > 0, mr, nr);
-            }
-        }
-    }
-    free(Ab); free(Bp); free(row);
+    pack_ctx pa = {fa, A, lda, K, Kp, Ab, MR}, pb = {fb, B, ldb, K, Kp, Bp, NR};
+    fp8_parallel_for(M, fp8_grain(K * 16, 8), pack_range, &pa);
+    fp8_parallel_for(N, fp8_grain(K * 16, 8), pack_range, &pb);
+    tile_ctx t = {M, N, Kp, alpha, Ab, Bp, C, ldc};
+    fp8_parallel_for(Np / NR, fp8_grain(NR * M * Kp, 1), tiles_range, &t);
+    free(Ab); free(Bp);
 }
-
 
 const fp8_backend fp8_avx512_be = {
     "avx512", x5_to_f32, x5_to_bf16, x5_from_f32, x5_dot, x5_gemm_nt

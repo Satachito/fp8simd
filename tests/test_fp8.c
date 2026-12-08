@@ -183,6 +183,33 @@ static void test_backend(const fp8_backend *be)
         free(A); free(B); free(C);
     }
     printf("  worst relative error (|err| / sum|a*b|): %.3g\n", worst);
+
+    printf("[%s] NaN / Inf propagation in dot / gemm (small-M and packed paths)\n", be->name);
+    for (int trial = 0; trial < 16; trial++) {
+        int fa = trial & 1, fb = (trial >> 1) & 1;
+        size_t M = (trial & 4) ? 40 : 5, N = 11, K = 77 + trial;
+        uint8_t *A = malloc(M * K), *B = malloc(N * K);
+        float *C = malloc(M * N * 4);
+        for (size_t i = 0; i < M * K; i++) A[i] = (uint8_t)(rand() & 0x37);
+        for (size_t i = 0; i < N * K; i++) B[i] = (uint8_t)(rand() & 0x37);
+        /* specials: NaN in a row of A and of B; for E5M2 also +Inf (row 1) and Inf*0 (row 3) */
+        A[2 * K + 5] = fa ? 0x7D : 0x7F;
+        B[4 * K + 70] = fb ? 0xFE : 0xFF;
+        if (fa) { A[1 * K + 9] = 0x7C; A[3 * K + 11] = 0xFC; }
+        if (fb && (trial & 8)) for (size_t k = 0; k < K; k++) B[6 * K + k] = 0;  /* Inf * 0 = NaN in row 3 */
+        be->gemm_nt(fa, fb, M, N, K, 1.0f, A, K, B, K, C, N);
+        for (size_t i = 0; i < M; i++)
+            for (size_t j = 0; j < N; j++) {
+                double s = 0;
+                for (size_t k = 0; k < K; k++)
+                    s += (double)fp8_ref_to_f32(fa, A[i * K + k]) * fp8_ref_to_f32(fb, B[j * K + k]);
+                float g = C[i * N + j], d = be->dot(fa, A + i * K, fb, B + j * K, K);
+                if (isnan(s)) { CHECK(isnan(g) && isnan(d), "%s special: want NaN (%zu,%zu) got %g / %g", be->name, i, j, g, d); }
+                else if (isinf(s)) { CHECK(g == (float)s && d == (float)s, "%s special: want %g (%zu,%zu) got %g / %g", be->name, s, i, j, g, d); }
+                else { CHECK(fabs(g - s) <= 1e-5 * fabs(s) + 1e-3 && fabs(d - s) <= 1e-5 * fabs(s) + 1e-3, "%s special finite (%zu,%zu)", be->name, i, j); }
+            }
+        free(A); free(B); free(C);
+    }
 }
 
 int main(void)

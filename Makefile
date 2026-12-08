@@ -32,13 +32,13 @@ build/fp8_avx512.o: src/fp8_avx512.c src/fp8.h | build
 build/fp8_neon.o: src/fp8_neon.c src/fp8.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 build/fp8_neon_bf16.o: src/fp8_neon_bf16.c src/fp8_neon.c src/fp8.h | build
-	$(CC) $(CFLAGS) -march=armv8.2-a+bf16 -c $< -o $@
+	$(CC) $(CFLAGS) -march=armv8.2-a+bf16+fp16fml -c $< -o $@
 build/libfp8.a: $(LIBOBJ)
 	ar rcs $@ $^
 build/test_fp8: tests/test_fp8.c build/libfp8.a
-	$(CC) $(CFLAGS) $(OMP) $< build/libfp8.a -lm -o $@
+	$(CC) $(CFLAGS) $(OMP) $< build/libfp8.a -lm -pthread -o $@
 build/bench_fp8: tests/bench_fp8.c build/libfp8.a
-	$(CC) $(CFLAGS) $< build/libfp8.a -lm -o $@
+	$(CC) $(CFLAGS) $< build/libfp8.a -lm -pthread -o $@
 test: build/test_fp8
 	./build/test_fp8
 bench: build/bench_fp8

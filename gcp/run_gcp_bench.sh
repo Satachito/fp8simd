@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fp8proto を GCP の実機 (C4A / T2A / C4) でビルド・全数テスト・ベンチして結果を回収する。
+# fp8simd を GCP の実機 (C4A / T2A / C4) でビルド・全数テスト・ベンチして結果を回収する。
 # インスタンスは終了時 (正常/エラー/Ctrl-C) に必ず削除。保険として GCP 側でも
 # --max-run-duration で一定時間後に自動削除される。
 #
@@ -93,8 +93,8 @@ trap 'exit 130' INT TERM
 
 # 並列 ssh で鍵生成が競合しないよう先に作っておく
 [ -f "$HOME/.ssh/google_compute_engine" ] || ! command -v ssh-keygen >/dev/null || ssh-keygen -q -t rsa -N "" -f "$HOME/.ssh/google_compute_engine"
-TARBALL="$OUT/fp8proto-src.tar.gz"
-tar czf "$TARBALL" -C "$(dirname "$SRC")" --exclude='build*' --exclude='gcp_results' --exclude='*.tar.gz' "$(basename "$SRC")"
+TARBALL="$OUT/fp8simd-src.tar.gz"
+tar czf "$TARBALL" -C "$SRC" --exclude='./build*' --exclude='./gcp_results' --exclude='./.git' --exclude='*.tar.gz' --exclude='*.zip' .
 
 pick_zone() {   # $1=key $2=machine type
   local var
@@ -125,14 +125,14 @@ run_one() {
     sleep 10
     [ "$i" = 30 ] && { echo "ERROR: ssh できません"; return 1; }
   done
-  "${G[@]}" compute scp --zone "$zone" "${SSH_EXTRA[@]}" "$TARBALL" "$name":fp8proto-src.tar.gz
+  "${G[@]}" compute scp --zone "$zone" "${SSH_EXTRA[@]}" "$TARBALL" "$name":fp8simd-src.tar.gz
   echo "== build / test / bench"
   "${G[@]}" compute ssh "$name" --zone "$zone" "${SSH_EXTRA[@]}" --command "bash -s" <<REMOTE
 set -e
 export DEBIAN_FRONTEND=noninteractive
 sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq build-essential >/dev/null
-mkdir -p out && tar xzf fp8proto-src.tar.gz && cd fp8proto
-{ echo "machine: $mt  zone: $zone"; lscpu; echo; grep -m1 -E '^(flags|Features)' /proc/cpuinfo; gcc --version | head -1; } > ~/out/sysinfo.txt
+mkdir -p out fp8simd && tar xzf fp8simd-src.tar.gz -C fp8simd && cd fp8simd
+{ echo "fp8simd version: \$(cat VERSION 2>/dev/null)  machine: $mt  zone: $zone"; lscpu; echo; grep -m1 -E '^(flags|Features)' /proc/cpuinfo; gcc --version | head -1; } > ~/out/sysinfo.txt
 make -j\$(nproc) > ~/out/build.txt 2>&1
 ( time TEST_STRIDE=$TEST_STRIDE ./build/test_fp8 ) > ~/out/test.txt 2>&1 || true
 ./build/bench_fp8 > ~/out/bench.txt 2>&1

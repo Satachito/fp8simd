@@ -51,6 +51,20 @@ const fp8_backend *fp8_backend_avx2(void);    /* NULL if not compiled in / not s
 const fp8_backend *fp8_backend_avx512(void);  /* needs AVX512F/BW/VL + VBMI + BF16 */
 const fp8_backend *fp8_backend_neon(void);    /* AArch64 */
 const fp8_backend *fp8_backend_neon_bf16(void); /* AArch64 + FEAT_BF16 (BFDOT), runtime-detected */
+/* GEMM threading (default: env FP8_THREADS, else 1). Conversions/dot stay single-threaded. */
+void fp8_set_num_threads(int n);
+int  fp8_get_num_threads(void);
+int  fp8_num_cpus(void);
+typedef void (*fp8_range_fn)(void *ctx, size_t begin, size_t end);
+/* run fn over [0,n) split into contiguous chunks of >= grain items on the GEMM threads */
+void fp8_parallel_for(size_t n, size_t grain, fp8_range_fn fn, void *ctx);
+/* grain so that each thread gets at least ~4M multiply-adds (thread start-up is ~10-50 us) */
+static inline size_t fp8_grain(size_t macs_per_item, size_t min_grain)
+{
+    size_t g = macs_per_item ? (size_t)4000000 / macs_per_item : min_grain;
+    return g > min_grain ? g : min_grain;
+}
+
 /* Best backend for the running CPU (env FP8_BACKEND=scalar|avx2|avx512|neon|neon_bf16 overrides). */
 const fp8_backend *fp8_backend_best(void);
 

@@ -3,13 +3,13 @@
  *   tables (64 entries each); ZIP gives BF16 in order; SHLL #16 gives FP32.
  * Encode: same integer-RNE + FADD-magic scheme as x86 (assumes FPCR.FZ=0, RN mode,
  *   the default on macOS/Linux).
- * Dot/GEMM: FP32 FMA (8x8 micro-kernel).  Next step on Apple M2+: BFDOT/BFMMLA,
- *   and on Armv9.5 FP8 hardware: FDOT/FMLALB (FP8) — plug in as another backend. */
+ * Dot/GEMM: see the section below.  Future: Armv9.5 FP8 FDOT/FMLALB as another backend. */
 #include "fp8.h"
 #ifdef __aarch64__
 #include <arm_neon.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 static uint8_t tab[2][2][128] __attribute__((aligned(16)));
 static int tab_ready;
@@ -136,29 +136,251 @@ static void ne_from_f32(fp8_format f, const float *s, uint8_t *d, size_t n, int 
     }
 }
 
+/* ===================== dot / GEMV / GEMM =====================
+ * "Scaled FP16" decode: FP8 -> FP16 bit pattern with plain integer ops, no table.
+ *   E5M2 : h = v << 8                  (E5M2 is exactly the top byte of FP16)
+ *   E4M3 : h = s<<15 | (v&0x7F)<<7     (= value * 2^-8, exact incl. subnormals)
+ * The 2^8 per E4M3 operand is folded into the final scale.  E4M3 NaN (S.1111.111) would
+ * decode to a finite value, so rows containing it are detected with a byte scan and the
+ * affected outputs are set to NaN.  E5M2 Inf/NaN decode natively.
+ * Baseline : FP16 -> FP32 with FCVTL, FP32 FMA.
+ * +FHM     : FMLAL/FMLAL2 (FP16 x FP16 -> FP32 exact products, FP32 accumulate), no FCVTL.
+ * GEMM (large M) : packed panels; FP32 FMA 8x8 (baseline) or BFDOT 8x8 (+BF16). */
+#if defined(FP8_NEON_BF16) && defined(__ARM_FEATURE_FP16_FML)
+#define USE_FHM 1
+#else
+#define USE_FHM 0
+#endif
+
+static inline void dec16_h(fp8_format f, uint8x16_t v, uint16x8_t *h0, uint16x8_t *h1)
+{
+    const uint8x16_t z = vdupq_n_u8(0);
+    uint16x8_t w0 = vreinterpretq_u16_u8(vzip1q_u8(z, v)), w1 = vreinterpretq_u16_u8(vzip2q_u8(z, v));
+    if (f == FP8_E5M2) { *h0 = w0; *h1 = w1; return; }
+    const uint16x8_t sm = vdupq_n_u16(0x8000);
+    *h0 = vsriq_n_u16(w0, vbicq_u16(w0, sm), 1);   /* keep bit15 (sign), insert mag<<7 */
+    *h1 = vsriq_n_u16(w1, vbicq_u16(w1, sm), 1);
+}
+static inline void dec16_hf32(fp8_format f, uint8x16_t v, float32x4_t y[4])
+{
+    uint16x8_t h0, h1;
+    dec16_h(f, v, &h0, &h1);
+    float16x8_t a = vreinterpretq_f16_u16(h0), b = vreinterpretq_f16_u16(h1);
+    y[0] = vcvt_f32_f16(vget_low_f16(a)); y[1] = vcvt_high_f32_f16(a);
+    y[2] = vcvt_f32_f16(vget_low_f16(b)); y[3] = vcvt_high_f32_f16(b);
+}
+static inline uint8x16_t ld16z(const uint8_t *p, size_t n)  /* load up to 16, zero-fill */
+{
+    if (n >= 16) return vld1q_u8(p);
+    uint8_t t[16] = {0}; memcpy(t, p, n); return vld1q_u8(t);
+}
+static int nan_e4m3(const uint8_t *p, size_t n)
+{
+    uint8x16_t m = vdupq_n_u8(0), hi = vdupq_n_u8(0x80);
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) m = vmaxq_u8(m, vorrq_u8(vld1q_u8(p + i), hi));
+    int r = vmaxvq_u8(m) == 0xFF;
+    for (; i < n; i++) r |= (p[i] & 0x7F) == 0x7F;
+    return r;
+}
+static inline float fmt_scale(fp8_format fa, fp8_format fb)
+{
+    return (fa == FP8_E4M3 ? 256.f : 1.f) * (fb == FP8_E4M3 ? 256.f : 1.f);
+}
+static inline int has_nan(fp8_format f, const uint8_t *p, size_t n) { return f == FP8_E4M3 && nan_e4m3(p, n); }
+
 static float ne_dot(fp8_format fa, const uint8_t *a, fp8_format fb, const uint8_t *b, size_t n)
 {
-    tabs_t ta = load_tabs(fa), tb = load_tabs(fb);
-    float32x4_t c[4] = {vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0)};
-    float32x4_t x[4], y[4];
-    for (size_t i = 0; i < n; i += 16) {
-        uint8x16_t va, vb;
-        if (n - i >= 16) { va = vld1q_u8(a + i); vb = vld1q_u8(b + i); }
-        else {
-            uint8_t t1[16] = {0}, t2[16] = {0};
-            memcpy(t1, a + i, n - i); memcpy(t2, b + i, n - i);
-            va = vld1q_u8(t1); vb = vld1q_u8(t2);
-        }
-        dec16_f32(&ta, va, x); dec16_f32(&tb, vb, y);
-        for (int q = 0; q < 4; q++) c[q] = vfmaq_f32(c[q], x[q], y[q]);
+    float32x4_t c[8];
+    for (int q = 0; q < 8; q++) c[q] = vdupq_n_f32(0);
+    size_t i = 0;
+#if USE_FHM
+    for (; i < n; i += 32) {
+        uint16x8_t a0, a1, b0, b1;
+        dec16_h(fa, ld16z(a + i, n - i), &a0, &a1); dec16_h(fb, ld16z(b + i, n - i), &b0, &b1);
+        float16x8_t x0 = vreinterpretq_f16_u16(a0), x1 = vreinterpretq_f16_u16(a1);
+        float16x8_t y0 = vreinterpretq_f16_u16(b0), y1 = vreinterpretq_f16_u16(b1);
+        c[0] = vfmlalq_low_f16(c[0], x0, y0); c[1] = vfmlalq_high_f16(c[1], x0, y0);
+        c[2] = vfmlalq_low_f16(c[2], x1, y1); c[3] = vfmlalq_high_f16(c[3], x1, y1);
+        if (i + 16 >= n) break;
+        dec16_h(fa, ld16z(a + i + 16, n - i - 16), &a0, &a1); dec16_h(fb, ld16z(b + i + 16, n - i - 16), &b0, &b1);
+        x0 = vreinterpretq_f16_u16(a0); x1 = vreinterpretq_f16_u16(a1);
+        y0 = vreinterpretq_f16_u16(b0); y1 = vreinterpretq_f16_u16(b1);
+        c[4] = vfmlalq_low_f16(c[4], x0, y0); c[5] = vfmlalq_high_f16(c[5], x0, y0);
+        c[6] = vfmlalq_low_f16(c[6], x1, y1); c[7] = vfmlalq_high_f16(c[7], x1, y1);
     }
-    return vaddvq_f32(vaddq_f32(vaddq_f32(c[0], c[1]), vaddq_f32(c[2], c[3])));
+#else
+    for (; i < n; i += 32) {
+        float32x4_t x[4], y[4];
+        dec16_hf32(fa, ld16z(a + i, n - i), x); dec16_hf32(fb, ld16z(b + i, n - i), y);
+        for (int q = 0; q < 4; q++) c[q] = vfmaq_f32(c[q], x[q], y[q]);
+        if (i + 16 >= n) break;
+        dec16_hf32(fa, ld16z(a + i + 16, n - i - 16), x); dec16_hf32(fb, ld16z(b + i + 16, n - i - 16), y);
+        for (int q = 0; q < 4; q++) c[4 + q] = vfmaq_f32(c[4 + q], x[q], y[q]);
+    }
+#endif
+    for (int q = 0; q < 4; q++) c[q] = vaddq_f32(c[q], c[q + 4]);
+    float r = vaddvq_f32(vaddq_f32(vaddq_f32(c[0], c[1]), vaddq_f32(c[2], c[3]))) * fmt_scale(fa, fb);
+    if (has_nan(fa, a, n) || has_nan(fb, b, n)) return NAN;
+    return r;
 }
 
+/* ---- small-M (GEMV-like): A rows pre-decoded (scaled) in L1, B decoded in registers ---- */
+#define SMALL_M 24
+#if USE_FHM
+typedef uint16_t adec_t;   /* scaled FP16 */
+static void dec_row(fp8_format f, const uint8_t *s, adec_t *d, size_t K, size_t Kq)
+{
+    for (size_t k = 0; k < Kq; k += 16) {
+        uint16x8_t h0, h1;
+        dec16_h(f, ld16z(s + k, k < K ? K - k : 0), &h0, &h1);
+        vst1q_u16(d + k, h0); vst1q_u16(d + k + 8, h1);
+    }
+}
+static inline __attribute__((always_inline))
+void gemv_blk(const int MB, fp8_format fb, const adec_t *A, size_t Kq,
+              const uint8_t *b0, const uint8_t *b1, size_t K, float out[4][2])
+{
+    const int NA = MB <= 2 ? 4 : 2;
+    float32x4_t c[4][2][4];
+    for (int r = 0; r < MB; r++) for (int j = 0; j < 2; j++) for (int q = 0; q < NA; q++) c[r][j][q] = vdupq_n_f32(0);
+    for (size_t k = 0; k < K; k += 16) {
+        uint16x8_t p0, p1, q0, q1;
+        dec16_h(fb, ld16z(b0 + k, K - k), &p0, &p1);
+        dec16_h(fb, ld16z(b1 + k, K - k), &q0, &q1);
+        float16x8_t P0 = vreinterpretq_f16_u16(p0), P1 = vreinterpretq_f16_u16(p1);
+        float16x8_t Q0 = vreinterpretq_f16_u16(q0), Q1 = vreinterpretq_f16_u16(q1);
+        for (int r = 0; r < MB; r++) {
+            float16x8_t x0 = vreinterpretq_f16_u16(vld1q_u16(A + r * Kq + k));
+            float16x8_t x1 = vreinterpretq_f16_u16(vld1q_u16(A + r * Kq + k + 8));
+            c[r][0][0] = vfmlalq_low_f16(c[r][0][0], x0, P0);
+            c[r][0][1] = vfmlalq_high_f16(c[r][0][1], x0, P0);
+            c[r][0][2 % NA] = vfmlalq_low_f16(c[r][0][2 % NA], x1, P1);
+            c[r][0][3 % NA] = vfmlalq_high_f16(c[r][0][3 % NA], x1, P1);
+            c[r][1][0] = vfmlalq_low_f16(c[r][1][0], x0, Q0);
+            c[r][1][1] = vfmlalq_high_f16(c[r][1][1], x0, Q0);
+            c[r][1][2 % NA] = vfmlalq_low_f16(c[r][1][2 % NA], x1, Q1);
+            c[r][1][3 % NA] = vfmlalq_high_f16(c[r][1][3 % NA], x1, Q1);
+        }
+    }
+    for (int r = 0; r < MB; r++)
+        for (int j = 0; j < 2; j++) {
+            float32x4_t t = vaddq_f32(c[r][j][0], c[r][j][1]);
+            if (NA == 4) t = vaddq_f32(t, vaddq_f32(c[r][j][2], c[r][j][3]));
+            out[r][j] = vaddvq_f32(t);
+        }
+}
+#else
+typedef float adec_t;      /* scaled FP32 */
+static void dec_row(fp8_format f, const uint8_t *s, adec_t *d, size_t K, size_t Kq)
+{
+    for (size_t k = 0; k < Kq; k += 16) {
+        float32x4_t y[4];
+        dec16_hf32(f, ld16z(s + k, k < K ? K - k : 0), y);
+        for (int q = 0; q < 4; q++) vst1q_f32(d + k + 4 * q, y[q]);
+    }
+}
+static inline __attribute__((always_inline))
+void gemv_blk(const int MB, fp8_format fb, const adec_t *A, size_t Kq,
+              const uint8_t *b0, const uint8_t *b1, size_t K, float out[4][2])
+{
+    const int NA = MB <= 2 ? 4 : 2;
+    float32x4_t c[4][2][4];
+    for (int r = 0; r < MB; r++) for (int j = 0; j < 2; j++) for (int q = 0; q < NA; q++) c[r][j][q] = vdupq_n_f32(0);
+    for (size_t k = 0; k < K; k += 16) {
+        float32x4_t y0[4], y1[4];
+        dec16_hf32(fb, ld16z(b0 + k, K - k), y0);
+        dec16_hf32(fb, ld16z(b1 + k, K - k), y1);
+        for (int r = 0; r < MB; r++)
+            for (int q = 0; q < 4; q++) {
+                float32x4_t x = vld1q_f32(A + r * Kq + k + 4 * q);
+                c[r][0][q % NA] = vfmaq_f32(c[r][0][q % NA], x, y0[q]);
+                c[r][1][q % NA] = vfmaq_f32(c[r][1][q % NA], x, y1[q]);
+            }
+    }
+    for (int r = 0; r < MB; r++)
+        for (int j = 0; j < 2; j++) {
+            float32x4_t t = vaddq_f32(c[r][j][0], c[r][j][1]);
+            if (NA == 4) t = vaddq_f32(t, vaddq_f32(c[r][j][2], c[r][j][3]));
+            out[r][j] = vaddvq_f32(t);
+        }
+}
+#endif
+
+typedef struct {
+    fp8_format fb; size_t M, N, K, Kq, ldb, ldc; float alpha, scale;
+    const adec_t *Ad; const uint8_t *anan, *B; float *C;
+} gemv_ctx;
+
+static void gemv_range(void *vp, size_t pb, size_t pe)   /* units = pairs of B rows */
+{
+    const gemv_ctx *g = vp;
+    float out[4][2];
+    for (size_t p = pb; p < pe; p++) {
+        size_t j = 2 * p;
+        int nb = j + 1 < g->N ? 2 : 1;
+        const uint8_t *b0 = g->B + j * g->ldb, *b1 = nb == 2 ? b0 + g->ldb : b0;
+        int bn0 = has_nan(g->fb, b0, g->K), bn1 = nb == 2 && has_nan(g->fb, b1, g->K);
+        for (size_t i = 0; i < g->M; i += 4) {
+            int mb = g->M - i < 4 ? (int)(g->M - i) : 4;
+            const adec_t *a = g->Ad + i * g->Kq;
+            switch (mb) {
+            case 1: gemv_blk(1, g->fb, a, g->Kq, b0, b1, g->K, out); break;
+            case 2: gemv_blk(2, g->fb, a, g->Kq, b0, b1, g->K, out); break;
+            case 3: gemv_blk(3, g->fb, a, g->Kq, b0, b1, g->K, out); break;
+            default: gemv_blk(4, g->fb, a, g->Kq, b0, b1, g->K, out); break;
+            }
+            for (int r = 0; r < mb; r++) {
+                float *c = g->C + (i + r) * g->ldc + j;
+                int an = g->anan[i + r];
+                c[0] = (an || bn0) ? NAN : out[r][0] * g->scale;
+                if (nb == 2) c[1] = (an || bn1) ? NAN : out[r][1] * g->scale;
+            }
+        }
+    }
+}
+
+static void ne_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
+                           const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
+                           float *C, size_t ldc)
+{
+    size_t Kq = (K + 15) / 16 * 16;
+    gemv_ctx g = {fb, M, N, K, Kq, ldb, ldc, alpha, 0, NULL, NULL, B, C};
+    g.scale = alpha * fmt_scale(fa, fb);
+    adec_t *Ad = malloc(M * Kq * sizeof(adec_t) + 64);
+    uint8_t *anan = malloc(M + 1);
+    for (size_t i = 0; i < M; i++) { dec_row(fa, A + i * lda, Ad + i * Kq, K, Kq); anan[i] = (uint8_t)has_nan(fa, A + i * lda, K); }
+    g.Ad = Ad; g.anan = anan;
+    fp8_parallel_for((N + 1) / 2, fp8_grain(2 * M * K, 16), gemv_range, &g);
+    free(Ad); free(anan);
+}
+
+/* ---- large M: packed panels, 8x8 tiles, parallel over B panels ---- */
 #define MR 8
 #define NR 8
 #define KC 256
-/* Ap: [kc][8] (A micro-panel, column-major), Bp: [kc][8] */
+
+typedef struct {
+    fp8_format f; const uint8_t *X; size_t ldx, K, Kp; void *P;
+} pack_ctx;
+
+typedef struct {
+    size_t M, N, Kp; float alpha; const void *Ap, *Bp; float *C; size_t ldc;
+} tile_ctx;
+
+#ifndef FP8_NEON_BF16
+/* FP32 panels: [r/8][k][r%8] */
+static void pack_f32_range(void *vp, size_t rb, size_t re)
+{
+    const pack_ctx *c = vp;
+    float *row = malloc(c->K * 4 + 64);
+    for (size_t r = rb; r < re; r++) {
+        ne_to_f32(c->f, c->X + r * c->ldx, row, c->K);
+        float *P = (float *)c->P + (r / 8) * c->Kp * 8 + (r % 8);
+        for (size_t k = 0; k < c->K; k++) P[k * 8] = row[k];
+    }
+    free(row);
+}
 static void kern8x8(size_t kc, const float *Ap, const float *Bp, float *C, size_t ldc,
                     float alpha, int accum, int mr, int nr)
 {
@@ -181,158 +403,45 @@ static void kern8x8(size_t kc, const float *Ap, const float *Bp, float *C, size_
         for (int j = 0; j < nr; j++)
             C[i * ldc + j] = accum ? C[i * ldc + j] + t[i][j] : t[i][j];
 }
-
-/* Small-M path (GEMV-like): decode B rows on the fly into an L1 buffer, no packing. */
-#define SMALL_M 24
-static void ne_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
-                           const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
-                           float *C, size_t ldc)
+static void tiles_range(void *vp, size_t pb, size_t pe)
 {
-    size_t Kq = (K + 15) / 16 * 16, Mp = (M + 3) & ~(size_t)3;
-    float *Af = calloc(Mp * Kq, 4), *bt = calloc(2 * Kq, 4);
-    for (size_t i = 0; i < M; i++) ne_to_f32(fa, A + i * lda, Af + i * Kq, K);
-    for (size_t j = 0; j < N; j += 2) {
-        int nb = N - j >= 2 ? 2 : 1;
-        ne_to_f32(fb, B + j * ldb, bt, K);
-        if (nb == 2) ne_to_f32(fb, B + (j + 1) * ldb, bt + Kq, K); else memset(bt + Kq, 0, Kq * 4);
-        for (size_t i = 0; i < M; i += 4) {
-            float32x4_t c[4][2];
-            for (int r = 0; r < 4; r++) c[r][0] = c[r][1] = vdupq_n_f32(0);
-            const float *a = Af + i * Kq;
-            for (size_t k = 0; k < Kq; k += 4) {
-                float32x4_t b0 = vld1q_f32(bt + k), b1 = vld1q_f32(bt + Kq + k);
-                for (int r = 0; r < 4; r++) {
-                    float32x4_t x = vld1q_f32(a + r * Kq + k);
-                    c[r][0] = vfmaq_f32(c[r][0], x, b0);
-                    c[r][1] = vfmaq_f32(c[r][1], x, b1);
-                }
-            }
-            for (int r = 0; r < 4 && i + r < M; r++) {
-                C[(i + r) * ldc + j] = alpha * vaddvq_f32(c[r][0]);
-                if (nb == 2) C[(i + r) * ldc + j + 1] = alpha * vaddvq_f32(c[r][1]);
+    const tile_ctx *t = vp;
+    const float *Ap = t->Ap, *Bp = t->Bp;
+    size_t K = t->Kp;
+    for (size_t p = pb; p < pe; p++) {
+        size_t jb = p * NR;
+        int nr = (int)(t->N - jb < NR ? t->N - jb : NR);
+        for (size_t kb = 0; kb < K; kb += KC) {
+            size_t kc = K - kb < KC ? K - kb : KC;
+            for (size_t ib = 0; ib < t->M; ib += MR) {
+                int mr = (int)(t->M - ib < MR ? t->M - ib : MR);
+                kern8x8(kc, Ap + (ib / MR) * K * MR + kb * MR, Bp + p * K * NR + kb * NR,
+                        t->C + ib * t->ldc + jb, t->ldc, t->alpha, kb > 0, mr, nr);
             }
         }
     }
-    free(Af); free(bt);
 }
-
-static void ne_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
-                       const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
-                       float *C, size_t ldc)
-{
-    if (M <= SMALL_M) { ne_gemm_smallm(fa, fb, M, N, K, alpha, A, lda, B, ldb, C, ldc); return; }
-    size_t Mp = (M + MR - 1) / MR * MR, Np = (N + NR - 1) / NR * NR;
-    float *Ap = calloc(Mp * K + 16, 4), *Bp = calloc(Np * K + 16, 4), *row = malloc(K * 4 + 64);
-    for (size_t i = 0; i < M; i++) {
-        ne_to_f32(fa, A + i * lda, row, K);
-        float *P = Ap + (i / MR) * K * MR + (i % MR);
-        for (size_t k = 0; k < K; k++) P[k * MR] = row[k];
-    }
-    for (size_t j = 0; j < N; j++) {
-        ne_to_f32(fb, B + j * ldb, row, K);
-        float *P = Bp + (j / NR) * K * NR + (j % NR);
-        for (size_t k = 0; k < K; k++) P[k * NR] = row[k];
-    }
-    for (size_t kb = 0; kb < K; kb += KC) {
-        size_t kc = K - kb < KC ? K - kb : KC;
-        for (size_t jb = 0; jb < N; jb += NR) {
-            int nr = (int)(N - jb < NR ? N - jb : NR);
-            for (size_t ib = 0; ib < M; ib += MR) {
-                int mr = (int)(M - ib < MR ? M - ib : MR);
-                kern8x8(kc, Ap + (ib / MR) * K * MR + kb * MR, Bp + (jb / NR) * K * NR + kb * NR,
-                        C + ib * ldc + jb, ldc, alpha, kb > 0, mr, nr);
-            }
-        }
-    }
-    free(Ap); free(Bp); free(row);
-}
-
-#ifndef FP8_NEON_BF16
-#if defined(__linux__)
-#include <sys/auxv.h>
-#ifndef HWCAP2_BF16
-#define HWCAP2_BF16 (1 << 14)
-#endif
-static int has_bf16(void) { return (getauxval(AT_HWCAP2) & HWCAP2_BF16) != 0; }
-#elif defined(__APPLE__)
-#include <sys/sysctl.h>
-static int has_bf16(void) { int v = 0; size_t l = sizeof v;
-    return sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &l, NULL, 0) == 0 && v; }
+#define ELEM_T float
+#define PACK_RANGE pack_f32_range
+#define KPAD(K) (K)
 #else
-static int has_bf16(void) { return 0; }
-#endif
-const fp8_backend *fp8_neon_bf16_impl(void) __attribute__((weak));
-const fp8_backend *fp8_backend_neon_bf16(void)
-{
-    return (fp8_neon_bf16_impl && has_bf16()) ? fp8_neon_bf16_impl() : NULL;
-}
-static const fp8_backend neon_be = {
-    "neon", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt
-};
-const fp8_backend *fp8_backend_neon(void) { tab_init(); return &neon_be; }
-#else
-/* ======== BF16 variant (FEAT_BF16: BFDOT), compiled with +bf16, selected at runtime ========
- * FP8 -> BF16 (TBL) then BFDOT: 2-way BF16 dot with FP32 accumulate, the NEON analogue of
- * VDPBF16PS.  Available on Neoverse V1/V2 (e.g. GCP C4A Axion), Apple M2 and later. */
+/* BF16 pair panels: [r/8][k/2][r%8][2] */
 #define BF(x) vreinterpretq_bf16_u16(x)
-
-static float nb_dot(fp8_format fa, const uint8_t *a, fp8_format fb, const uint8_t *b, size_t n)
+static void pack_bf16_range(void *vp, size_t rb, size_t re)
 {
-    tabs_t ta = load_tabs(fa), tb = load_tabs(fb);
-    float32x4_t c0 = vdupq_n_f32(0), c1 = c0, c2 = c0, c3 = c0;
-    uint16x8_t a0, a1, b0, b1;
-    size_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        dec16_bf16(&ta, vld1q_u8(a + i), &a0, &a1); dec16_bf16(&tb, vld1q_u8(b + i), &b0, &b1);
-        c0 = vbfdotq_f32(c0, BF(a0), BF(b0)); c1 = vbfdotq_f32(c1, BF(a1), BF(b1));
-        dec16_bf16(&ta, vld1q_u8(a + i + 16), &a0, &a1); dec16_bf16(&tb, vld1q_u8(b + i + 16), &b0, &b1);
-        c2 = vbfdotq_f32(c2, BF(a0), BF(b0)); c3 = vbfdotq_f32(c3, BF(a1), BF(b1));
+    const pack_ctx *c = vp;
+    uint16_t *row = calloc(c->Kp + 16, 2);
+    for (size_t r = rb; r < re; r++) {
+        row[c->Kp - 1] = 0;
+        ne_to_bf16(c->f, c->X + r * c->ldx, row, c->K);
+        uint32_t *D = (uint32_t *)((uint16_t *)c->P + (r / 8) * c->Kp * 8) + (r % 8);
+        const uint32_t *s32 = (const uint32_t *)row;
+        for (size_t kk = 0; kk < c->Kp / 2; kk++) D[kk * 8] = s32[kk];
     }
-    for (; i < n; i += 16) {
-        uint8_t t1[16] = {0}, t2[16] = {0};
-        size_t m = n - i < 16 ? n - i : 16;
-        memcpy(t1, a + i, m); memcpy(t2, b + i, m);
-        dec16_bf16(&ta, vld1q_u8(t1), &a0, &a1); dec16_bf16(&tb, vld1q_u8(t2), &b0, &b1);
-        c0 = vbfdotq_f32(c0, BF(a0), BF(b0)); c1 = vbfdotq_f32(c1, BF(a1), BF(b1));
-    }
-    return vaddvq_f32(vaddq_f32(vaddq_f32(c0, c1), vaddq_f32(c2, c3)));
+    free(row);
 }
-
-static void nb_gemm_smallm(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
-                           const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
-                           float *C, size_t ldc)
-{
-    size_t Kq = (K + 15) / 16 * 16, Mp = (M + 3) & ~(size_t)3;
-    uint16_t *Ab = calloc(Mp * Kq, 2), *bt = calloc(2 * Kq, 2);
-    for (size_t i = 0; i < M; i++) ne_to_bf16(fa, A + i * lda, Ab + i * Kq, K);
-    for (size_t j = 0; j < N; j += 2) {
-        int nb = N - j >= 2 ? 2 : 1;
-        ne_to_bf16(fb, B + j * ldb, bt, K);
-        if (nb == 2) ne_to_bf16(fb, B + (j + 1) * ldb, bt + Kq, K); else memset(bt + Kq, 0, Kq * 2);
-        for (size_t i = 0; i < M; i += 4) {
-            float32x4_t c[4][2];
-            for (int r = 0; r < 4; r++) c[r][0] = c[r][1] = vdupq_n_f32(0);
-            const uint16_t *a = Ab + i * Kq;
-            for (size_t k = 0; k < Kq; k += 8) {
-                bfloat16x8_t b0 = BF(vld1q_u16(bt + k)), b1 = BF(vld1q_u16(bt + Kq + k));
-                for (int r = 0; r < 4; r++) {
-                    bfloat16x8_t x = BF(vld1q_u16(a + r * Kq + k));
-                    c[r][0] = vbfdotq_f32(c[r][0], x, b0);
-                    c[r][1] = vbfdotq_f32(c[r][1], x, b1);
-                }
-            }
-            for (int r = 0; r < 4 && i + r < M; r++) {
-                C[(i + r) * ldc + j] = alpha * vaddvq_f32(c[r][0]);
-                if (nb == 2) C[(i + r) * ldc + j + 1] = alpha * vaddvq_f32(c[r][1]);
-            }
-        }
-    }
-    free(Ab); free(bt);
-}
-
-/* Ap: [kc/2][8] BF16 pairs (rows), Bp: [kc/2][8] BF16 pairs (cols). 8x8 tile, 16 BFDOT per K-pair. */
-static void nb_kern8x8(size_t kc, const uint16_t *Ap, const uint16_t *Bp, float *C, size_t ldc,
-                       float alpha, int accum, int mr, int nr)
+static void kern8x8(size_t kc, const uint16_t *Ap, const uint16_t *Bp, float *C, size_t ldc,
+                    float alpha, int accum, int mr, int nr)
 {
     float32x4_t c[8][2];
     for (int i = 0; i < 8; i++) c[i][0] = c[i][1] = vdupq_n_f32(0);
@@ -353,45 +462,76 @@ static void nb_kern8x8(size_t kc, const uint16_t *Ap, const uint16_t *Bp, float 
         for (int j = 0; j < nr; j++)
             C[i * ldc + j] = accum ? C[i * ldc + j] + t[i][j] : t[i][j];
 }
-
-static void nb_pack(fp8_format f, const uint8_t *X, size_t ldx, size_t R, size_t K, size_t Kp,
-                    uint16_t *P, uint16_t *row)
-{   /* layout [r/8][k/2][r%8][2] */
-    for (size_t r = 0; r < R; r++) {
-        row[Kp - 1] = 0;
-        ne_to_bf16(f, X + r * ldx, row, K);
-        uint32_t *D = (uint32_t *)(P + (r / 8) * Kp * 8) + (r % 8);
-        const uint32_t *s32 = (const uint32_t *)row;
-        for (size_t kk = 0; kk < Kp / 2; kk++) D[kk * 8] = s32[kk];
-    }
-}
-
-static void nb_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
-                       const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
-                       float *C, size_t ldc)
+static void tiles_range(void *vp, size_t pb, size_t pe)
 {
-    if (M <= SMALL_M) { nb_gemm_smallm(fa, fb, M, N, K, alpha, A, lda, B, ldb, C, ldc); return; }
-    size_t Kp = (K + 1) & ~(size_t)1, Mp = (M + 7) / 8 * 8, Np = (N + 7) / 8 * 8;
-    uint16_t *Ap = calloc(Mp * Kp + 16, 2), *Bp = calloc(Np * Kp + 16, 2), *row = calloc(Kp + 16, 2);
-    nb_pack(fa, A, lda, M, K, Kp, Ap, row);
-    nb_pack(fb, B, ldb, N, K, Kp, Bp, row);
-    for (size_t kb = 0; kb < Kp; kb += KC) {
-        size_t kc = Kp - kb < KC ? Kp - kb : KC;
-        for (size_t jb = 0; jb < N; jb += 8) {
-            int nr = (int)(N - jb < 8 ? N - jb : 8);
-            for (size_t ib = 0; ib < M; ib += 8) {
-                int mr = (int)(M - ib < 8 ? M - ib : 8);
-                nb_kern8x8(kc, Ap + (ib / 8) * Kp * 8 + kb * 8, Bp + (jb / 8) * Kp * 8 + kb * 8,
-                           C + ib * ldc + jb, ldc, alpha, kb > 0, mr, nr);
+    const tile_ctx *t = vp;
+    const uint16_t *Ap = t->Ap, *Bp = t->Bp;
+    size_t Kp = t->Kp;
+    for (size_t p = pb; p < pe; p++) {
+        size_t jb = p * 8;
+        int nr = (int)(t->N - jb < 8 ? t->N - jb : 8);
+        for (size_t kb = 0; kb < Kp; kb += KC) {
+            size_t kc = Kp - kb < KC ? Kp - kb : KC;
+            for (size_t ib = 0; ib < t->M; ib += 8) {
+                int mr = (int)(t->M - ib < 8 ? t->M - ib : 8);
+                kern8x8(kc, Ap + (ib / 8) * Kp * 8 + kb * 8, Bp + p * Kp * 8 + kb * 8,
+                        t->C + ib * t->ldc + jb, t->ldc, t->alpha, kb > 0, mr, nr);
             }
         }
     }
-    free(Ap); free(Bp); free(row);
+}
+#define ELEM_T uint16_t
+#define PACK_RANGE pack_bf16_range
+#define KPAD(K) (((K) + 1) & ~(size_t)1)
+#endif
+
+static void ne_gemm_nt(fp8_format fa, fp8_format fb, size_t M, size_t N, size_t K, float alpha,
+                       const uint8_t *A, size_t lda, const uint8_t *B, size_t ldb,
+                       float *C, size_t ldc)
+{
+    if (M <= SMALL_M) { ne_gemm_smallm(fa, fb, M, N, K, alpha, A, lda, B, ldb, C, ldc); return; }
+    size_t Kp = KPAD(K), Mp = (M + 7) / 8 * 8, Np = (N + 7) / 8 * 8;
+    ELEM_T *Ap = calloc(Mp * Kp + 16, sizeof(ELEM_T)), *Bp = calloc(Np * Kp + 16, sizeof(ELEM_T));
+    pack_ctx pa = {fa, A, lda, K, Kp, Ap}, pb = {fb, B, ldb, K, Kp, Bp};
+    fp8_parallel_for(M, fp8_grain(K * 16, 8), PACK_RANGE, &pa);
+    fp8_parallel_for(N, fp8_grain(K * 16, 8), PACK_RANGE, &pb);
+    tile_ctx t = {M, N, Kp, alpha, Ap, Bp, C, ldc};
+    fp8_parallel_for(Np / 8, fp8_grain(8 * M * Kp, 1), tiles_range, &t);
+    free(Ap); free(Bp);
 }
 
+#ifndef FP8_NEON_BF16
+#if defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP2_BF16
+#define HWCAP2_BF16 (1 << 14)
+#endif
+#ifndef HWCAP_ASIMDFHM
+#define HWCAP_ASIMDFHM (1 << 23)
+#endif
+static int has_v86(void) { return (getauxval(AT_HWCAP2) & HWCAP2_BF16) && (getauxval(AT_HWCAP) & HWCAP_ASIMDFHM); }
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+static int sysflag(const char *n) { int v = 0; size_t l = sizeof v; return sysctlbyname(n, &v, &l, NULL, 0) == 0 && v; }
+static int has_v86(void) { return sysflag("hw.optional.arm.FEAT_BF16") && sysflag("hw.optional.arm.FEAT_FHM"); }
+#else
+static int has_v86(void) { return 0; }
+#endif
+/* strong reference: fp8_neon_bf16.c is always linked (returns NULL if built without +bf16) */
+const fp8_backend *fp8_neon_bf16_impl(void);
+const fp8_backend *fp8_backend_neon_bf16(void)
+{
+    if (getenv("FP8_NO_BF16") || !has_v86()) return NULL;
+    return fp8_neon_bf16_impl();
+}
+static const fp8_backend neon_be = {
+    "neon", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt
+};
+const fp8_backend *fp8_backend_neon(void) { tab_init(); return &neon_be; }
+#else
 static const fp8_backend neon_bf16_be = {
-    "neon_bf16", ne_to_f32, ne_to_bf16, ne_from_f32, nb_dot, nb_gemm_nt
+    "neon_bf16", ne_to_f32, ne_to_bf16, ne_from_f32, ne_dot, ne_gemm_nt
 };
 const fp8_backend *fp8_neon_bf16_impl(void) { tab_init(); return &neon_bf16_be; }
 #endif
-#endif
+#endif /* __aarch64__ */

@@ -64,5 +64,26 @@ int main(int argc, char **argv)
         printf("\n");
         free(A); free(B); free(C);
     }
+    int T = fp8_num_cpus();
+    if (T > 1) {
+        const fp8_backend *be = fp8_backend_best();
+        printf("\nGEMM multi-threaded (%s, %d threads vs 1 thread), GFLOP/s\n", be->name, T);
+        for (int s = 0; s < nshape; s++) {
+            size_t M = shapes[s][0], N = shapes[s][1], K = shapes[s][2];
+            uint8_t *A = malloc(M * K), *B = malloc(N * K); float *C = malloc(M * N * 4);
+            for (size_t i = 0; i < M * K; i++) A[i] = (uint8_t)(rand() & 0x77);
+            for (size_t i = 0; i < N * K; i++) B[i] = (uint8_t)(rand() & 0x77);
+            double flop = 2.0 * M * N * K, t1, tT;
+            int reps = (int)fmax(1, 4e8 / flop);
+            fp8_set_num_threads(1);
+            TIME(t1, reps, be->gemm_nt(FP8_E4M3, FP8_E4M3, M, N, K, 1, A, K, B, K, C, N));
+            fp8_set_num_threads(T);
+            TIME(tT, reps, be->gemm_nt(FP8_E4M3, FP8_E4M3, M, N, K, 1, A, K, B, K, C, N));
+            fp8_set_num_threads(1);
+            char lbl[32]; snprintf(lbl, sizeof lbl, "%zux%zux%zu", M, N, K);
+            printf("%-18s %8.1f -> %8.1f  (x%.1f)\n", lbl, flop / t1 * 1e-9, flop / tT * 1e-9, t1 / tT);
+            free(A); free(B); free(C);
+        }
+    }
     return 0;
 }

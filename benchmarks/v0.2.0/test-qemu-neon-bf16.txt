@@ -1,0 +1,23 @@
+[scalar] decode: all 256 codes, lengths 1..300, offsets 0..3
+[scalar] encode: tails (lengths 1..300)
+[scalar] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[scalar] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 5.22e-07
+[scalar] NaN / Inf propagation in dot / gemm (small-M and packed paths)
+[neon] decode: all 256 codes, lengths 1..300, offsets 0..3
+[neon] encode: tails (lengths 1..300)
+[neon] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[neon] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 3.7e-07
+[neon] NaN / Inf propagation in dot / gemm (small-M and packed paths)
+[neon_bf16] decode: all 256 codes, lengths 1..300, offsets 0..3
+[neon_bf16] encode: tails (lengths 1..300)
+[neon_bf16] encode: exhaustive 2^32/1 patterns x 2 formats x 2 modes
+[neon_bf16] dot / gemm vs double reference
+  worst relative error (|err| / sum|a*b|): 6.21e-07
+[neon_bf16] NaN / Inf propagation in dot / gemm (small-M and packed paths)
+ALL PASSED
+
+real	9m24.593s
+user	36m38.513s
+sys	0m0.160s
