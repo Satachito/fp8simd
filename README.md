@@ -45,11 +45,11 @@ A と B の形式は別々に指定可（例: 重み E4M3 × 勾配 E5M2）。`a
 |---|---|---|---|
 | scalar | 256 エントリ LUT | 整数演算の参照実装 | LUT + FP32 の素朴なループ（"純ソフトエミュ" の基準） |
 | avx2 (+FMA, F16C) | FP16 へビット配置して VCVTPH2PS（E5M2 は FP16 の上位バイトそのもの、E4M3 は 2^8 倍＋NaN 補正） | 整数 RNE（正規数域）＋ FP 加算マジック（サブノーマル域、HW の RNE を利用） | FP32 FMA。GEMM は 6×16 マイクロカーネル |
-| avx512 (F/BW/VL+VBMI+BF16) | **VPERMI2B による 128 エントリのレジスタ内テーブル引き**（BF16 の下位/上位バイト表を zmm 4 本に保持、1 命令で 64 個）。符号は OR、BF16→FP32 はシフト | 同上（VADDPS{rn-sae} で丸めモード明示） | **VDPBF16PS**（積は厳密、FP32 累算）。GEMM は K ペアインタリーブのパネル＋8×32 マイクロカーネル |
+| avx512 (F/BW/VL+VBMI+BF16) | **VPERMI2B による 128 エントリのレジスタ内テーブル引き**（BF16 の下位/上位バイト表を zmm 4 本に保持、1 命令で 64 個）。符号は OR、BF16→FP32 はシフト | 同上（VADDPS{rn-sae} で丸めモード明示） | **VDPBF16PS**（積は厳密、FP32 累算）。GEMM は K ペアインタリーブのパネル＋8×32 マイクロカーネル（B は 32 行×256 の L1 ブロック単位で使う直前にパック） |
 | neon (AArch64) | **TBL/TBX** で 128 エントリ表（4 レジスタ表 ×2）、ZIP で BF16、SHLL #16 で FP32 | 同上 | dot / GEMV: **表を使わない「スケール付き FP16」デコード**（E5M2 は `USHLL #8`、E4M3 は `SSHLL #7` + `BIC` で `s<<15 \| mag<<7` = 値×2^-8、8 要素あたり 1〜2 命令）→ FCVTL → FP32 FMA。GEMM（M>24）は FP32 8×8 カーネル |
 | neon_bf16 (AArch64 + BF16 + FHM) | 同上 | 同上 | dot / GEMV: スケール付き FP16 を **FMLAL/FMLAL2** に直接（FP16×FP16→FP32 で積は厳密）。GEMM は K ペアパネル＋ **BFDOT** 8×8。実行時検出（Linux: HWCAP2_BF16+HWCAP_ASIMDFHM、macOS: hw.optional.arm.FEAT_BF16/FEAT_FHM）。C4A (Neoverse V2)、Apple M2 以降で有効 |
 
-全バックエンド共通で、M ≤ 24 の GEMM（LLM のトークン生成のような GEMV 的形状）は B をパックせず、
+M が小さい GEMM（AVX-512 は M ≤ 8、他は M ≤ 24）（LLM のトークン生成のような GEMV 的形状）は B をパックせず、
 A の行だけを一度展開して L1 に置き、B は FP8 のまま読んで**レジスタ内で展開して即積和**します（B 2 行 × A 最大 4 行のブロック）。
 E4M3 の NaN（S.1111.111）はスケール付き FP16 では有限値になってしまうので、行ごとのバイト走査で検出し、該当する出力を NaN にします。
 
