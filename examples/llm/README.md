@@ -7,6 +7,7 @@ FP8 (OCP E4M3) で配布されている LLM を、fp8simd の GEMV でそのま�
 |---|---|
 | `fp8llm.c` | 推論器本体（モデル読み込み mmap、スレッドプール、W8A8 線形層、RoPE/GQA attention、BPE トークナイザ、サンプリング） |
 | `convert_hf.py` | Hugging Face の safetensors → `.fp8l`（重み）＋ `.tok`（トークナイザ）。numpy と ml_dtypes だけで動く（torch 不要） |
+| `rag.py` | 最新情報を答えるための最小 RAG。質問ごとに Wikipedia を公式 API で検索し（API キー不要）、関係する段落や表の行を選んでプロンプトに入れてから fp8llm に答えさせる（標準ライブラリのみ） |
 | `compare_ref.py` | transformers (CPU) との突き合わせ。トークナイザ一致、位置ごとのロジット、greedy 生成を比較 |
 
 ## 対応モデルと FP8 形式
@@ -73,6 +74,18 @@ Raspberry Pi 5 の実測はまだありません。参考までに、v0.2.0 の 
 実装メモ：
 - ブロック単位スケールの重みは変換時に K ブロック順 `[nbk][N][128]` に並べ替えて保存しています。行優先のまま 128 バイトずつ飛び飛びに読むと、帯域が半分以下になったためです（開発用 VM で decode 約 2.5 倍）。
 - GEMV 1 回は数十 µs しかないので、呼び出しごとに pthread_create するライブラリのスレッドは使わず、推論器側に常駐スレッドプールを持っています（`fp8_set_num_threads(1)` で呼ぶ）。q/k/v と gate/up はそれぞれ 1 回のディスパッチにまとめています。
+
+## RAG（rag.py）
+```sh
+python3 rag.py ~/fp8llm-models/qwen3-8b.fp8l                    # 対話
+python3 rag.py ~/fp8llm-models/qwen3-8b.fp8l -q "2026年のノーベル物理学賞は誰が受賞した？"
+```
+1. モデルが質問から Wikipedia の記事名に近い英語の検索語を作る（`--no-rewrite` で質問をそのまま検索）
+2. Wikipedia を検索し、上位 2 記事を読む。表は 1 行を「国 | 値 | …」の 1 行にし、表の見出しを各段落の先頭に付ける
+3. BM25 で質問に近い段落を `--budget`（既定 1800 文字）まで選び、出典番号付きで fp8llm に渡す
+
+M4 Pro・Qwen3-8B での例：「2026年の名目GDP上位4か国」は IMF 2026 の値（米 32.6 兆・中 21.5 兆・独 5.5 兆・日 4.3 兆ドル）を正しく答え、全体で約 2 分。「2026年のノーベル物理学賞」は記事どおり Francis Halzen と答えて約 1 分。時間のほとんどは prefill（約 13 tok/s で 600〜1200 トークン）です。1B 級のモデルでは検索語づくりも回答もうまくいきませんでした。
+DuckDuckGo の HTML 版はスクリプトからのアクセスにボット確認を返すため使っていません。
 
 ## 未対応・次の候補
 - prefill はトークンごとに GEMV を回しています（M>1 の GEMM でまとめると長いプロンプトが速くなる）
