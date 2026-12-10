@@ -12,7 +12,7 @@ Standard library only.  Usage:
   python3 rag.py ~/fp8llm-models/qwen3-8b.fp8l                 # interactive
   python3 rag.py ~/fp8llm-models/qwen3-8b.fp8l -q "2026年のGDPランキングは?"
 """
-import argparse, html, json, math, html.parser, os, re, subprocess, sys, time, urllib.parse, urllib.request
+import argparse, html, json, math, unicodedata, html.parser, os, re, subprocess, sys, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 UA = "fp8llm-rag/0.1 (fp8simd example script)"
@@ -123,46 +123,56 @@ def terms(s):
     return t
 
 
-def passages(text, size=400):
-    """chunks of about `size` characters cut at line ends; table chunks start with the table header"""
-    out, cur, header, last = [], "", None, ""
+def passages(text, size=400, first_table=800):
+    """chunks of about `size` characters cut at line ends, as (text, kind): kind 0 = prose,
+    1 = start of a table (header + top rows, up to `first_table` characters), 2 = rest of a table.
+    Table chunks start with the table header."""
+    out, cur, header, last, kind = [], "", None, "", 0
+
+    def flush():
+        if cur.strip() and cur.strip() != last:
+            out.append((cur.strip(), kind))
+
     for line in text.split("\n"):
         if line.startswith("\x01"):   # table header row; the line before it usually says what the table is
-            if cur.strip() and cur.strip() != last:
-                out.append(cur.strip())
+            flush()
             header = (last + "\n" if last and len(last) < 200 else "") + line[1:]
-            cur = header + "\n"
+            cur, kind = header + "\n", 1
+            continue
+        if line == "\x02":
+            flush()
+            header, cur, kind = None, "", 0
             continue
         if header is None:
             last = line
-        if line == "\x02":
-            if cur.strip():
-                out.append(cur.strip())
-            header, cur = None, ""
-            continue
-        if len(cur) + len(line) > size and cur:
-            out.append(cur.strip())
-            cur = (header + "\n") if header else ""
+        if len(cur) + len(line) > (first_table if kind == 1 else size) and cur:
+            flush()
+            if header:
+                cur, kind = header + "\n", 2
+            else:
+                cur = ""
         cur += line + "\n"
-    if cur.strip():
-        out.append(cur.strip())
+    flush()
     return out
 
 
 def build_context(question, query, results, pages, budget):
+    question = unicodedata.normalize("NFKC", question)
     q = set(terms(question)) | set(terms(query))
-    cands = []   # (result index, position in page, text)
+    cands, kinds = [], []   # (result index, position in page, text), passage kind
     for i, (title, url, snip) in enumerate(results):
-        for j, p in enumerate(passages(pages.get(url, ""))):
+        for j, (p, k) in enumerate(passages(pages.get(url, ""))):
             cands.append((i, j, p))
+            kinds.append(k)
     if not cands:   # no page text: fall back to the search snippets
         cands = [(i, 0, r[2]) for i, r in enumerate(results) if r[2]]
+        kinds = [0] * len(cands)
     # BM25 over the passages
     toks = [terms(p) + terms(results[i][0]) for i, _, p in cands]   # page title counts for every passage
     N, avg = len(cands), sum(map(len, toks)) / max(1, len(cands))
     df = {w: sum(1 for t in toks if w in t) for w in q}
     scored = []
-    for (i, j, p), t in zip(cands, toks):
+    for (i, j, p), t, k in zip(cands, toks, kinds):
         sc = 0.0
         for w in q:
             f = t.count(w)
@@ -171,6 +181,9 @@ def build_context(question, query, results, pages, budget):
                 sc += idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * len(t) / avg))
         sc *= 1.0 / (1 + 0.15 * i)                  # earlier search hits are more relevant
         sc *= 1.0 + 0.3 * (j < 3)                    # so is the lead of an article
+        # the top of a table (header + first rows) is what ranking / "largest" questions need;
+        # rows from the middle of a long table match keywords just as well but are rarely the answer
+        sc *= {0: 1.0, 1: 2.0, 2: 0.3}[k]
         sc *= 1.0 + 0.2 * min(1, len(re.findall(r"\d[\d,.]*", p)) / 10)   # figures help for facts
         scored.append((sc, i, j, p))
     scored.sort(key=lambda c: -c[0])
