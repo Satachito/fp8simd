@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -902,6 +903,111 @@ static char *chat_wrap(int arch, const char *user, const char *sys)
     return o;
 }
 
+/* ============================================================== REPL (-r) */
+/* Interactive multi-turn chat.  The KV cache is kept across turns: each turn only
+ * prefills the new user message (prefixed with the end-of-turn marker of the previous
+ * assistant reply), so follow-up questions start answering immediately. */
+static volatile sig_atomic_t g_generating, g_interrupt;
+
+static void on_sigint(int sig)
+{
+    (void)sig;
+    if (g_generating) g_interrupt = 1;
+    else { static const char nl[] = "\n"; ssize_t r = write(2, nl, 1); (void)r; _exit(0); }
+}
+
+/* text to prefill for one user turn; first = start of conversation */
+static char *chat_turn(int arch, const char *user, const char *sys, int first)
+{
+    if (first) return chat_wrap(arch, user, sys);
+    size_t n = strlen(user) + 256;
+    char *o = xmalloc(n);
+    if (arch == 1)
+        snprintf(o, n, "<|im_end|>\n<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", user);
+    else
+        snprintf(o, n, "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n%s<|eot_id|>"
+                       "<|start_header_id|>assistant<|end_header_id|>\n\n", user);
+    return o;
+}
+
+static void repl(model *m, tokenizer *tk, state *s, const char *sys, int steps, float temp, float topp)
+{
+    const config *c = &m->c;
+    prob_idx *pbuf = xmalloc(sizeof(prob_idx) * c->vocab);
+    int tty = isatty(0), pos = 0;
+    char *line = NULL, *msg = NULL;
+    size_t cap = 0, mlen = 0;
+    signal(SIGINT, on_sigint);
+    fprintf(stderr, "[fp8llm] chat REPL: context %d tokens, up to %d tokens per reply. "
+                    "/reset clears the conversation, /quit (or Ctrl-D) exits, Ctrl-C stops a reply.\n"
+                    "         end a line with \\ to continue on the next line.\n", s->seq, steps);
+    for (;;) {
+        /* read one message (lines ending with a backslash continue) */
+        mlen = 0;
+        if (msg) msg[0] = 0;
+        int eof = 0;
+        for (;;) {
+            if (tty) { fputs(mlen ? "... " : "> ", stdout); fflush(stdout); }
+            ssize_t n = getline(&line, &cap, stdin);
+            if (n < 0) { eof = 1; break; }
+            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+            int cont = n > 0 && line[n - 1] == '\\';
+            if (cont) line[--n] = 0;
+            msg = realloc(msg, mlen + n + 2);
+            memcpy(msg + mlen, line, n);
+            mlen += n;
+            if (cont) msg[mlen++] = '\n';
+            msg[mlen] = 0;
+            if (!cont) break;
+        }
+        if (eof && !mlen) break;
+        if (!mlen) continue;
+        if (!strcmp(msg, "/quit") || !strcmp(msg, "/exit")) break;
+        if (!strcmp(msg, "/reset")) { pos = 0; fprintf(stderr, "[fp8llm] conversation cleared\n"); continue; }
+        if (!tty) printf("> %s\n", msg);
+
+        char *w = chat_turn(c->arch, msg, sys, pos == 0);
+        int *toks = xmalloc(sizeof(int) * (strlen(w) + 8));
+        int nt = encode(tk, w, 0, toks);
+        if (pos > 0 && pos + nt + 16 > s->seq) {   /* context full: start over with this message */
+            fprintf(stderr, "[fp8llm] context full (%d tokens), starting a new conversation\n", pos);
+            free(w); free(toks);
+            w = chat_turn(c->arch, msg, sys, 1);
+            toks = xmalloc(sizeof(int) * (strlen(w) + 8));
+            nt = encode(tk, w, 0, toks);
+            pos = 0;
+        }
+        free(w);
+        if (nt + 16 > s->seq) { fprintf(stderr, "[fp8llm] message too long for the context\n"); free(toks); continue; }
+
+        g_interrupt = 0;
+        g_generating = 1;
+        double t0 = now_s();
+        for (int i = 0; i < nt; i++) forward(m, s, toks[i], pos++, i == nt - 1);
+        double t1 = now_s();
+        free(toks);
+        int gen = 0, lim = steps < s->seq - pos ? steps : s->seq - pos;
+        int next = sample(s->logits, c->vocab, temp, topp, pbuf);
+        while (!g_interrupt && !is_eos(tk, next) && gen < lim) {
+            fwrite(tk->str[next], 1, tk->len[next], stdout);
+            fflush(stdout);
+            float *lg = forward(m, s, next, pos++, 1);
+            gen++;
+            next = sample(lg, c->vocab, temp, topp, pbuf);
+        }
+        g_generating = 0;
+        double t2 = now_s();
+        printf("\n");
+        fflush(stdout);
+        fprintf(stderr, "[fp8llm] %d tok prefill %.0f tok/s, %d tok decode %.1f tok/s, context %d/%d%s\n",
+                nt, nt / (t1 - t0), gen, gen ? gen / (t2 - t1) : 0.0, pos, s->seq,
+                g_interrupt ? " (stopped)" : gen >= lim && !is_eos(tk, next) ? " (length limit)" : "");
+    }
+    free(line);
+    free(msg);
+    free(pbuf);
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -909,11 +1015,13 @@ static void usage(void)
             "  -z <file>   tokenizer (default: model path with .tok)\n"
             "  -i <text>   prompt\n"
             "  -c          wrap the prompt in the model's chat template\n"
+            "  -r          interactive multi-turn chat (REPL); -n is per reply (default 1024),\n"
+            "              -l defaults to 4096, -t to 0.7\n"
             "  -y <text>   system prompt (with -c)\n"
             "  -I <ids>    prompt as comma-separated token ids (instead of -i)\n"
             "  -n <int>    max new tokens (default 256)\n"
             "  -l <int>    context length / KV cache size (default 2048)\n"
-            "  -t <float>  temperature (default 0 = greedy)\n"
+            "  -t <float>  temperature (default 0 = greedy; 0.7 with -r)\n"
             "  -p <float>  top-p (default 0.9, used when -t > 0)\n"
             "  -s <int>    random seed\n"
             "  -T <int>    threads (default: number of CPUs; performance cores on macOS)\n"
@@ -926,14 +1034,15 @@ int main(int argc, char **argv)
 {
     if (argc < 2) usage();
     const char *mpath = argv[1], *tpath = NULL, *prompt = NULL, *ids = NULL, *sys = NULL, *dump = NULL;
-    int steps = 256, ctx = 2048, threads = default_threads(), chat = 0, quiet = 0;
-    float temp = 0, topp = 0.9f;
+    int steps = 0, ctx = 0, threads = default_threads(), chat = 0, quiet = 0, interactive = 0;
+    float temp = -1, topp = 0.9f;
     uint64_t seed = (uint64_t)time(NULL);
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] != '-' || !a[1] || a[2]) usage();
         if (a[1] == 'c') { chat = 1; continue; }
         if (a[1] == 'q') { quiet = 1; continue; }
+        if (a[1] == 'r') { interactive = 1; continue; }
         if (i + 1 >= argc) usage();
         const char *v = argv[++i];
         switch (a[1]) {
@@ -951,6 +1060,9 @@ int main(int argc, char **argv)
         default: usage();
         }
     }
+    if (!steps) steps = interactive ? 1024 : 256;
+    if (!ctx) ctx = interactive ? 4096 : 2048;
+    if (temp < 0) temp = interactive ? 0.7f : 0;
     rng_state = seed ? seed : 1;
     BE = fp8_backend_best();
     fp8_set_num_threads(1);          /* parallelism is ours (persistent pool) */
@@ -969,6 +1081,18 @@ int main(int argc, char **argv)
     }
     tokenizer tk;
     load_tokenizer(&tk, tpath);
+
+    if (interactive) {
+        fprintf(stderr, "[fp8llm] %s: %s dim=%d layers=%d heads=%d/%d vocab=%d | backend=%s threads=%d\n",
+                mpath, c->arch == 1 ? "qwen3" : "llama", c->dim, c->n_layers, c->n_heads, c->n_kv, c->vocab,
+                BE->name, pool.n);
+        state s;
+        init_state(&s, c, ctx);
+        repl(&m, &tk, &s, sys, steps, temp, topp);
+        pool_free();
+        munmap(m.map, m.map_len);
+        return 0;
+    }
 
     int *toks = xmalloc(sizeof(int) * (ctx + 4096 + (prompt ? 4 * strlen(prompt) : 0)));
     int nt = 0;
