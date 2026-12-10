@@ -31,8 +31,22 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include "../../src/fp8.h"
+
+/* Default thread count. On Apple Silicon the efficiency cores are much slower and
+ * become stragglers in every GEMV (M4 Pro, Qwen3-0.6B: 12 threads 69 tok/s vs 8
+ * P-core threads 125 tok/s), so use only the performance cores there. */
+static int default_threads(void) {
+#ifdef __APPLE__
+    int n = 0; size_t len = sizeof n;
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &n, &len, NULL, 0) == 0 && n > 0) return n;
+#endif
+    return fp8_num_cpus();
+}
 
 #define E4M3_MAX 448.0f
 
@@ -902,7 +916,7 @@ static void usage(void)
             "  -t <float>  temperature (default 0 = greedy)\n"
             "  -p <float>  top-p (default 0.9, used when -t > 0)\n"
             "  -s <int>    random seed\n"
-            "  -T <int>    threads (default: number of CPUs)\n"
+            "  -T <int>    threads (default: number of CPUs; performance cores on macOS)\n"
             "  -L <file>   dump FP32 logits of every position (for validation)\n"
             "  -q          print generated token ids instead of text\n");
     exit(1);
@@ -912,7 +926,7 @@ int main(int argc, char **argv)
 {
     if (argc < 2) usage();
     const char *mpath = argv[1], *tpath = NULL, *prompt = NULL, *ids = NULL, *sys = NULL, *dump = NULL;
-    int steps = 256, ctx = 2048, threads = fp8_num_cpus(), chat = 0, quiet = 0;
+    int steps = 256, ctx = 2048, threads = default_threads(), chat = 0, quiet = 0;
     float temp = 0, topp = 0.9f;
     uint64_t seed = (uint64_t)time(NULL);
     for (int i = 2; i < argc; i++) {

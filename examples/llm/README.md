@@ -34,7 +34,7 @@ make
 ./fp8llm qwen3-0.6b.fp8l -c -i "日本の首都はどこですか?"          # チャットテンプレート付き
 ./fp8llm qwen3-0.6b.fp8l -i "Once upon a time" -n 128 -t 0.7 -p 0.9
 ```
-主なオプション：`-c` チャットテンプレート（Qwen3 は thinking 無効の形）、`-y` システムプロンプト、`-n` 生成トークン数、`-t` 温度（0 = greedy、既定）、`-p` top-p、`-s` シード、`-T` スレッド数（既定は全コア）、`-l` コンテキスト長（既定 2048）、`-I` トークン ID 列で入力、`-L` 全位置のロジットをダンプ、`-q` トークン ID を出力。
+主なオプション：`-c` チャットテンプレート（Qwen3 は thinking 無効の形）、`-y` システムプロンプト、`-n` 生成トークン数、`-t` 温度（0 = greedy、既定）、`-p` top-p、`-s` シード、`-T` スレッド数（既定は全コア、macOS では高性能コアの数）、`-l` コンテキスト長（既定 2048）、`-I` トークン ID 列で入力、`-L` 全位置のロジットをダンプ、`-q` トークン ID を出力。
 終了時に prefill / decode の tok/s を stderr に出します。`FP8LLM_PROFILE=1` で線形層・lm_head・attention の時間内訳も出ます。
 
 ## 正しさの確認（transformers 5.x / torch 2.15、CPU、x86 AVX-512）
@@ -63,6 +63,8 @@ W8A8 は E4M3 の丸めが 1 つ反転するだけで値が最大 6% 動くカ�
 | Llama-3.2-1B | 973 MB | +525 MB | +263 MB |
 
 開発用 VM（Xeon 2.3 GHz 4 vCPU、AVX-512、4 スレッド）での decode：Qwen3-0.6B 24〜28 tok/s（`--head fp8` で 35〜38）、Llama-3.2-1B 12〜13 tok/s（`--head fp8` で 14〜15）。
+
+Apple M4 Pro（macOS、`make CC=clang`、neon_bf16、高性能コア 8 スレッド）での decode：Qwen3-0.6B 約 125 tok/s、Llama-3.2-1B 約 96 tok/s。全 12 コアを使うと高効率コアが遅れて Qwen3-0.6B で 69 tok/s まで落ちるため、macOS の既定は高性能コアの数にしています。
 
 Raspberry Pi 5 の実測はまだありません。参考までに、v0.2.0 の Neoverse-N1（Cortex-A76 と同系統）での NEON GEMV は 4 スレッドで 15.6 GFLOP/s（重み 7.8 GB/s 相当）。Pi 5 でもこれが上限になるとすると、Qwen3-0.6B で 10 tok/s 前後、Llama-3.2-1B で 5〜7 tok/s です（Pi 5 の実効メモリ帯域は 10 GB/s 前後）。Arm の GEMV カーネルが速くなれば、推論器はそのまま速くなります。
 
