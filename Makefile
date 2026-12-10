@@ -45,4 +45,12 @@ bench: build/bench_fp8
 	./build/bench_fp8
 clean:
 	rm -rf build
-.PHONY: all test bench clean
+# リリースタグ: VERSION の値で HEAD に v<VERSION> を付けて push（既にあれば何もしない）
+VERSION_STR := $(shell cat VERSION)
+tag:
+	@if git rev-parse -q --verify "refs/tags/v$(VERSION_STR)" >/dev/null; then \
+	  echo "tag v$(VERSION_STR) already exists (skip)"; \
+	else \
+	  git tag "v$(VERSION_STR)" && git push origin "v$(VERSION_STR)"; \
+	fi
+.PHONY: all test bench clean tag

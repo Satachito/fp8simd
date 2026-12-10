@@ -81,6 +81,10 @@ ESTIMATE_ONLY=1 ./gcp/run_gcp_bench.sh       # 見積もりだけ
 PROJECT=my-proj ./gcp/run_gcp_bench.sh       # 実行（既定 us-central1、オンデマンド、全数テスト）
 PROJECT=my-proj SPOT=1 MACHINES="c4a c4" ./gcp/run_gcp_bench.sh
 ```
+最新の main を測ってリリースタグも付けるなら（タグ名は `VERSION` から決まり、既にあれば飛ばします）:
+```sh
+git pull && make tag; SPOT=1 PROJECT=my-proj ./gcp/run_gcp_bench.sh
+```
 - 安全策: trap で終了時/エラー時/Ctrl-C 時に削除。加えて `--max-run-duration 60m --instance-termination-action DELETE` で GCP 側でも 60 分後に自動削除。ラベル `purpose=fp8bench` 付き。
 - リージョン: T2A は us-central1 / europe-west4 / asia-southeast1 のみなので、3 機種そろえるなら既定の us-central1 が無難。ゾーンは提供ゾーンから自動選択（`ZONE_T2A=...` などで固定可）。
 - クォータ: 新しいプロジェクトでは機種別 CPU クォータ（T2A_CPUS / C4A_CPUS / C4_CPUS など）が足りないことがあります。失敗した機種だけログに出て、ほかは続行します。
